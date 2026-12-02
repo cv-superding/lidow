@@ -316,10 +316,31 @@ body {
   color: var(--text);
   background: var(--bg-hover);
 }
+.composer-chip:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.composer-toggle {
+  min-height: 28px;
+  height: auto;
+  padding-block: 6px;
+  border-color: var(--border);
+  color: var(--text-body);
+}
+.composer-toggle-status {
+  padding-left: 5px;
+  border-left: 1px solid currentColor;
+  font-size: 10.5px;
+}
+.composer-toggle:disabled {
+  cursor: not-allowed;
+  color: var(--text-dim);
+  background: var(--surface-sunken);
+}
 /* 激活态：与平台网页里按钮高亮保持一致（用户一眼看出开关已开） */
 .composer-chip[data-active='true'] {
   color: var(--accent);
-  border-color: transparent;
+  border-color: color-mix(in srgb, var(--accent) 25%, var(--border));
   background: var(--accent-soft);
   font-weight: 500;
 }

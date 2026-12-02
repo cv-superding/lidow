@@ -3,6 +3,7 @@
   "compilerOptions": {
     "lib": ["ES2023", "DOM", "DOM.Iterable"],
     "types": ["node"],
+    "jsx": "react-jsx",
     "paths": {
       "@shared/*": ["./src/shared/*"],
       "@main/*": ["./src/main/*"]

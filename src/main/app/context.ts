@@ -1,5 +1,6 @@
 import { app, BrowserWindow, Notification, session, shell, webContents } from 'electron'
 import type { WebContents } from 'electron'
+import { externalHttpUrl, webviewNavigation } from '@shared/navigation'
 import { existsSync, mkdirSync, readdirSync, writeFileSync, cpSync, statSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -484,10 +485,10 @@ export class AppContext {
       if (think) this.thinkBuffers.set(sessionId, think.slice(0, 20_000))
       this.emit({ type: 'think-chunk', sessionId, think })
     })
-    this.overlay.setToggleStateHandler((think, search, thinkAvailable, searchAvailable) => {
+    this.overlay.setToggleStateHandler((sessionId, think, search, thinkAvailable, searchAvailable) => {
       this.emit({
         type: 'toggle-state',
-        sessionId: '',
+        sessionId,
         think,
         search,
         thinkAvailable,
@@ -552,10 +553,39 @@ export class AppContext {
     // 等于同一项目的上下文接力：新窗口从上次的进度接着干。
     this.overlay.onContinueProject = (webContentsId) =>
       void this.continueProjectInNewChat(webContentsId)
+    const openBrowserLink = (raw: string, sessionId = ''): void => {
+      const target = externalHttpUrl(raw)
+      if (!target) {
+        this.emit({
+          type: 'notice',
+          sessionId,
+          level: 'warn',
+          message: '已阻止非 http(s) 或无效的外部链接'
+        })
+        return
+      }
+      if (process.env.LIDOW_WEB_SERVER === '1') {
+        this.emit({
+          type: 'notice',
+          sessionId,
+          level: 'warn',
+          message: '外部链接需要在浏览器中打开',
+          actionUrl: target,
+          actionLabel: '在新标签页打开'
+        })
+        return
+      }
+      void shell.openExternal(target).catch(() => {
+        this.emit({
+          type: 'notice',
+          sessionId,
+          level: 'warn',
+          message: '无法打开系统浏览器，请稍后重试'
+        })
+      })
+    }
     this.overlay.onOpenExternal = (webContentsId, url) => {
-      const target = url || webContents.fromId(webContentsId)?.getURL()
-      // 只放行 http(s)：file:// 或自定义协议会被系统 shell 直接执行
-      if (target && /^https?:\/\//i.test(target)) void shell.openExternal(target)
+      openBrowserLink(url || webContents.fromId(webContentsId)?.getURL() || '')
     }
     // 记录会话 ↔ 平台对话 URL：换绑 webview 时才能导航回正确的对话。
     // 没有这个映射，子代理/自动续接切回父会话后页面停在别人的对话里。
@@ -716,25 +746,36 @@ export class AppContext {
       // 主进程侧再兜底提示一次，避免用户只看到 Google 的报错页。
       if (wc.getType() === 'webview') {
         const webServerMode = process.env.LIDOW_WEB_SERVER === '1'
-        // Google OAuth 在嵌入 webview 里会被拒绝；桌面版改用同一分区的独立顶层窗口。
-        // Web 版（Docker）宿主窗口不可见，只能提示改用邮箱登录或导入 Cookie。
-        if (!webServerMode) {
-          // 覆盖三种入口：window.open 弹窗、页面跳转、服务端 302。
-          wc.setWindowOpenHandler(({ url }) => {
-            if (isGoogleAuthUrl(url)) {
-              this.openGoogleAuthWindow(wc, url)
-              return { action: 'deny' }
-            }
-            return { action: 'allow' }
+        // 保留桌面版现有 Google 登录入口，不扩展其适配或环境伪装逻辑。
+        // 普通新窗口统一外开，避免无返回入口的应用内弹窗。
+        const trustedInitialOrigins = [...this.providerRegistries.values()].flatMap((registry) =>
+          registry.list().flatMap((provider) => {
+            const home = externalHttpUrl(provider.home)
+            return provider.enabled && home ? [new URL(home).origin] : []
           })
-          const routeGoogleAuth = (event: { preventDefault(): void }, url: string): void => {
-            if (!isGoogleAuthUrl(url)) return
+        )
+        wc.setWindowOpenHandler(({ url }) => {
+          if (!webServerMode && isGoogleAuthUrl(url)) this.openGoogleAuthWindow(wc, url)
+          else openBrowserLink(url, this.overlay.sessionOfWebContents(wc.id) ?? '')
+          return { action: 'deny' }
+        })
+        const routeNavigation = (event: { preventDefault(): void }, url: string): void => {
+          if (!webServerMode && isGoogleAuthUrl(url)) {
             event.preventDefault()
             this.openGoogleAuthWindow(wc, url)
+            return
           }
-          wc.on('will-navigate', routeGoogleAuth)
-          wc.on('will-redirect', routeGoogleAuth)
+          const action = webviewNavigation(wc.getURL(), url, trustedInitialOrigins)
+          if (action === 'internal') return
+          event.preventDefault()
+          const sessionId = this.overlay.sessionOfWebContents(wc.id) ?? ''
+          if (action === 'external') openBrowserLink(url, sessionId)
+          else openBrowserLink('', sessionId)
         }
+        wc.on('will-navigate', routeNavigation)
+        wc.on('will-redirect', (event, url, _isInPlace, isMainFrame) => {
+          if (isMainFrame) routeNavigation(event, url)
+        })
         const warnGoogle = (url: string): void => {
           if (!isGoogleAuthUrl(url)) return
           if (Date.now() - this.lastGoogleLoginNoticeAt < 20_000) return

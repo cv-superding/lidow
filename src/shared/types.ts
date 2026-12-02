@@ -567,8 +567,8 @@ export type OverlayEvent =
   /** 网页开关状态（深度思考 / 智能搜索）——chip 高亮用 */
   | {
       type: 'toggle-state'
-      think: boolean
-      search: boolean
+      think: boolean | null
+      search: boolean | null
       thinkAvailable?: boolean
       searchAvailable?: boolean
     }

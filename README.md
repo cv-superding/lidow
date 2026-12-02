@@ -16,7 +16,7 @@
 [![Electron](https://img.shields.io/badge/Electron-45-47848F?logo=electron&logoColor=white)](https://www.electronjs.org/)
 [![React](https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=black)](https://react.dev/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-strict-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
-[![Tests](https://img.shields.io/badge/tests-255%20passing-brightgreen.svg)](#快速开始)
+[![Tests](https://img.shields.io/badge/tests-274%20passing-brightgreen.svg)](#快速开始)
 [![Node](https://img.shields.io/badge/node-%E2%89%A520.19-339933?logo=nodedotjs&logoColor=white)](#快速开始)
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](https://github.com/cv-superding/lidow/pulls)
 [![Docker](https://img.shields.io/badge/Docker-Native%20Web%20UI-2496ED?logo=docker&logoColor=white)](docs/docker.md)
@@ -90,19 +90,31 @@ Lidow 把 DeepSeek / Claude / ChatGPT / Gemini / 豆包 / 通义千问 / 文心�
 - **技能中心**：项目 / 用户 / 回收站分级管理，启用开关即时生效；支持从 GitHub 仓库安装、从 Claude Code / Codex / Cursor / Qoder 等其他 Agent 目录（含软链接技能）一键导入，新建、编辑、删除与恢复齐全
 - **DeepSeek 网页项目文件夹**：网页侧按 Lidow 项目分组会话，点击网页会话自动切回对应项目；长会话右侧提供默认收起的紧凑时间线，悬停展开、点击跳转
 
+## 本轮维护说明
+
+本维护分支在远端 `master`（`v1.0.13`）之上，聚焦两类边界问题：
+
+- **安全导航**：应用内 webview 仅保留当前平台同源的 HTTP(S) 页面；跨源 HTTP(S) 链接交给系统浏览器。文件、自定义协议、无效地址以及包含 URL 用户名/密码的地址会被拦截。Docker/Web 模式没有可见的系统浏览器窗口，会在界面通知中提供“在新标签页打开”，由访问者自己的浏览器执行。
+- **开关状态反馈**：输入区的“深度思考 / 智能搜索”只展示平台网页读回的 `aria-pressed`、`aria-checked`、`data-state` 或明确状态类；没有可靠标记时显示“待确认”，网页未就绪显示“未就绪”，不会用背景色猜测状态。状态按会话隔离，忙碌时禁止重复切换。
+
+这是基于 `v1.0.13` 远端 `master` 的可审阅维护分支，不是已发布的稳定版本；真实平台登录、平台改版后的选择器、窄窗口/200% 缩放和 Electron 打包验收仍需在目标环境中完成。请先阅读下方的安全边界和故障排查，再用于真实项目。
+
 ## 快速开始
 
 ```bash
-# 依赖：Node ≥ 20.19（22/24 推荐）
-npm install
+# 开发依赖：Node ≥ 20.19（项目 CI 使用 Node 22）
+npm ci
 npm run dev        # 开发模式
 npm test           # 单元测试
+npm run typecheck  # TypeScript 类型检查
+npm run lint       # ESLint 检查
+npm run build      # 构建桌面端和 Web 前端
 npm run dist:win   # Windows 安装包 + 便携版
 npm run dist:mac   # macOS universal dmg + zip（Intel + Apple Silicon）
 npm run dist:linux # Linux 解包目录（Docker 构建也用它）
 ```
 
-macOS 包未做 Apple 签名/公证；首次打开如被 Gatekeeper 拦截，在 Finder 里右键 App →「打开」。
+从源码运行需在 `lidow/` 根目录执行命令。`npm ci` 按锁文件安装依赖，不会生成 API key，也不会让任何 AI 平台账号自动登录。`npm run build` 构建桌面主进程、preload 与 Web 前端；打包命令需在对应目标系统构建。Linux 命令产出目录而非 Linux 安装包。macOS 打包产物未做 Apple 签名/公证；首次打开如被 Gatekeeper 拦截，请在 Finder 中右键 App →「打开」。
 
 
 1. 启动后选择一个工作目录（或从模板初始化）
@@ -127,6 +139,43 @@ Google OAuth 会被平台拒绝，请用邮箱/验证码登录。
 
 默认只监听本机；远程访问请设置 `LIDOW_BIND_ADDR=0.0.0.0` 和 `LIDOW_WEB_TOKEN`，
 访问时带 `?token=...`，并放在 HTTPS/VPN 之后。数据卷、登录、GPU 等说明见 **[Docker 部署文档](docs/docker.md)**。
+
+## 配置、数据与边界
+
+- **桌面版数据**：Electron 使用系统用户数据目录保存设置、项目索引、会话、日志、插件和平台登录分区；Windows 默认是 `%APPDATA%/lidow/`。不要把该目录提交到 Git，也不要把 Cookie、导出的会话或日志分享给他人。
+- **Docker/Web 环境变量**（`.env` 可选，未设置时使用以下默认值）：
+
+  | 变量 | 默认值 | 用途 |
+  | --- | --- | --- |
+  | `LIDOW_BIND_ADDR` | `127.0.0.1` | 宿主监听地址；远程访问前必须配合访问令牌和 HTTPS/VPN |
+  | `LIDOW_WEB_PORT` | `6080` | 宿主映射端口（容器内固定 `6080`） |
+  | `LIDOW_WEB_TOKEN` | 空 | 访问令牌；设置后 URL 需带 `?token=...` |
+  | `LIDOW_SCREEN` | `1360x860x24` | 隐藏网页宿主的虚拟屏幕尺寸 |
+  | `LIDOW_ENABLE_GPU` | `0` | 默认软件渲染；确认透传 GPU 后才改为 `1` |
+  | `PUID` / `PGID` | `1000` / `1000` | 容器写入工作区的 Linux 用户和组 |
+  | `TZ` | `Asia/Shanghai` | 容器时区 |
+
+- **工具边界**：工具命令和文件操作受项目目录、安全确认、SSRF 与危险命令检测约束；网页平台的登录、额度、风控和选择器变化由平台负责，Lidow 不绕过这些限制。
+- **外链边界**：只处理完整的 `http://` / `https://` 地址；不执行 `file:`, `javascript:`, 自定义协议、控制字符或带嵌入凭据的 URL。
+- **执行前审核**：工具能力包含读写项目文件和执行命令。先检查 AI 提出的计划、待执行命令和文件 diff；不要批准不认识的脚本、批量删除或访问不必要的数据，重要文件先备份。
+- **Web 远程访问**：Docker 默认只绑定 `127.0.0.1` 且令牌默认为空；远程部署时设置强令牌并经 HTTPS/VPN 访问。令牌作为 `?token=...` 使用，不要把含令牌的链接发给他人或提交到代码库；没有令牌不要公开监听。
+
+## 升级与支持边界
+
+- **二进制安装**：从 [GitHub Releases](https://github.com/cv-superding/lidow/releases) 下载与操作系统相符的正式发行包；在 Windows 先选择安装版或便携版，在 macOS 使用 DMG/ZIP。打包文件需与当前 CPU 架构、系统要求兼容；新版本以 Releases 页面实际发布资产为准。本维护分支没有发布发行包。
+- **从源码更新**：先备份本地项目数据，核对 Git 状态和目标版本，再按版本说明更新代码与锁文件后运行 `npm ci`。默认分支的发布历史和可审阅维护分支须区分；不要把未审阅的维护分支直接当稳定升级版本。
+- **桌面与 Docker 是不同部署方式**：桌面版直接从 Electron 使用本机工作区与会话；Docker/Web UI 可由浏览器访问，由容器中的隐藏 Chromium 承载平台网页。运行时数据分别保存在桌面用户数据目录或 Docker 卷与 `workspace/`，两者不自动互通。
+- **平台适配并非永久保证**：内置 Provider 列表是源码中的默认配置，不保证第三方网页持续兼容；平台改版、登录挑战、地区限制和网络策略可能令登录或交互失败。Linux 桌面仅列有目录构建脚本，不据此承诺所有发行版上的桌面安装包或支持；Docker 的构建要求与网络限制见 [Docker 文档](docs/docker.md)。
+
+## 故障排查
+
+- **开发依赖安装失败**：确认 Node.js 不低于 `20.19`、npm 可用，再按锁文件运行 `npm ci`。不要绕过 TLS 校验安装依赖。
+- **项目页没有登录或回复**：在所选 Provider 的网页内检查登录状态，再尝试正常刷新页面；平台登录或账号被限流时，按平台提供的验证流程处理。Lidow 不会绕过平台验证。
+- **开关状态显示“待确认”**：页面没有可靠的明确状态标记；以平台网页上的开关为准，不要把未知状态当作已关闭。
+- **外部链接未打开**：检查目标是不是有效的 HTTP(S) 地址；Web/Docker 模式需在当前浏览器中选择通知里的“在新标签页打开”。被浏览器拦截新标签时，允许这次用户手势打开，或检查浏览器设置。
+- **平台回复卡住或工具结果异常**：先停止当前任务，检查网页是否仍在加载并阅读待执行的工具调用；确认当前项目路径、依赖和命令正确后，再查看对应日志与 [使用手册](docs/usage.md)。
+- **容器无法访问**：先检查 `docker compose ps`、`docker compose logs -f lidow` 与端口映射；确认工作区权限。远程访问需检查网络端口与令牌配置，但不要把带令牌的访问链接贴到公开问题中。
+- **报告安全问题或适配缺陷**：提交问题前删除 Cookie、访问令牌、私有目录、个人项目内容及日志里的敏感数据，仅保留可公开复现的必要信息。
 
 ## 文档
 

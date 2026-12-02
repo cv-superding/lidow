@@ -25,6 +25,7 @@ import { readTextCapped } from '@main/tools/fs'
 import { IMAGE_EXTS, savePastedImages } from './pasteImages'
 import { Logger } from '@main/infra/log'
 import { isAbsoluteProjectPath, isPathInside } from '@shared/path'
+import { externalHttpUrl } from '@shared/navigation'
 import type {
   AppSettings,
   ChatAttachment,
@@ -784,11 +785,14 @@ export function registerHandlers(
     })
   })
   R('openExternal', async (url: string) => {
-    const u = String(url ?? '')
-    // 只放行 http(s)，避免 file:// 或自定义协议被执行
-    if (!/^https?:\/\//i.test(u)) return false
-    await shell.openExternal(u)
-    return true
+    const u = externalHttpUrl(String(url ?? ''))
+    if (!u) return false
+    try {
+      await shell.openExternal(u)
+      return true
+    } catch {
+      return false
+    }
   })
   R('editAction', (action: string) => {
     const allowed = ['undo', 'redo', 'cut', 'copy', 'paste', 'selectAll'] as const

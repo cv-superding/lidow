@@ -173,7 +173,13 @@ interface LidowState {
   pendingSince: number
   confirmRequest: { callId: string; reason: string; sessionId?: string } | null
   plan: TaskPlan | null
-  notices: { level: string; message: string; ts: number }[]
+  notices: {
+    level: string
+    message: string
+    ts: number
+    actionUrl?: string
+    actionLabel?: string
+  }[]
   /** 应用内更新状态（main 自动检查 + 下载进度） */
   updateState: UpdateState
   /** 用户点「稍后」隐藏的版本（本次运行内不再主动弹） */
@@ -187,8 +193,9 @@ interface LidowState {
   installedPlugins: InstalledPlugin[]
   /** 网页开关状态（深度思考 / 智能搜索），由 overlay 轮询上报 */
   toggleState: {
-    think: boolean
-    search: boolean
+    sessionId: string
+    think: boolean | null
+    search: boolean | null
     thinkAvailable: boolean
     searchAvailable: boolean
   }
@@ -240,7 +247,7 @@ interface LidowState {
   stop(level: 'generate' | 'tool' | 'auto-loop' | 'all'): Promise<void>
   answerConfirm(ok: boolean): Promise<void>
   notice(message: string, level?: 'info' | 'warn' | 'error'): void
-  scheduleNoticeRemoval(ts: number): void
+  scheduleNoticeRemoval(ts: number, delayMs?: number): void
   checkUpdate(manual?: boolean): Promise<void>
   downloadUpdate(): Promise<void>
   dismissUpdate(): void
@@ -473,7 +480,7 @@ export const useStore = create<LidowState>((set, get) => ({
   mcpServers: [],
   mcpTools: [],
   installedPlugins: [],
-  toggleState: { think: false, search: false, thinkAvailable: false, searchAvailable: false },
+  toggleState: { sessionId: '', think: null, search: null, thinkAvailable: false, searchAvailable: false },
   marketResults: [],
   marketWarning: '',
   builtinPlugins: [],
@@ -1162,10 +1169,10 @@ export const useStore = create<LidowState>((set, get) => ({
     get().scheduleNoticeRemoval(ts)
   },
   // 通知 4.5s 后自动退场（以 ts 为幂等 id）
-  scheduleNoticeRemoval(ts: number) {
+  scheduleNoticeRemoval(ts: number, delayMs = 4500) {
     window.setTimeout(() => {
       set((s) => ({ notices: s.notices.filter((n) => n.ts !== ts) }))
-    }, 4500)
+    }, delayMs)
   },
 
   async checkUpdate(manual = false) {
@@ -1546,12 +1553,24 @@ export const useStore = create<LidowState>((set, get) => ({
         if (e.sessionId === s.activeSession?.id) set({ plan: e.plan })
         break
       case 'notice': {
+        if (e.sessionId && e.sessionId !== s.activeSession?.id) break
         const ts = Date.now()
-        set({ notices: [...s.notices.slice(-20), { level: e.level, message: e.message, ts }] })
+        set({
+          notices: [
+            ...s.notices.slice(-20),
+            {
+              level: e.level,
+              message: e.message,
+              ts,
+              actionUrl: e.actionUrl,
+              actionLabel: e.actionLabel
+            }
+          ]
+        })
         // 任务被忽略时不会产生回复轮：清掉等待态，避免「正在思考」永久停留
         if (e.level === 'warn' && e.message.includes('已有任务在执行'))
           set({ pendingReplySessionId: '' })
-        get().scheduleNoticeRemoval(ts)
+        get().scheduleNoticeRemoval(ts, e.actionUrl ? 15_000 : undefined)
         break
       }
       case 'ui-panel': {
@@ -1560,8 +1579,10 @@ export const useStore = create<LidowState>((set, get) => ({
         break
       }
       case 'toggle-state':
+        if (!e.sessionId || e.sessionId !== s.activeSession?.id) break
         set({
           toggleState: {
+            sessionId: e.sessionId,
             think: e.think,
             search: e.search,
             thinkAvailable: Boolean(e.thinkAvailable),

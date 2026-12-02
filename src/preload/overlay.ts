@@ -5,6 +5,7 @@
  * 与 main 的通信：ipcRenderer 直连（沙箱 shim），页面脚本无法访问。
  */
 import { contextBridge, ipcRenderer } from 'electron'
+import { readToggleState } from '@shared/toggleState'
 import type { DomAdapter, OverlayCommand, OverlayEvent, ProjectFolderData } from '@shared/types'
 
 let adapter: DomAdapter | null = null
@@ -2667,7 +2668,7 @@ function renderGoogleLoginNotice(): void {
 function findToggleButton(keywords: string[]): HTMLElement | null {
   const candidates = [
     ...document.querySelectorAll<HTMLElement>(
-      'button, div[role="button"], [class*="button"], [aria-pressed]'
+      'button, div[role="button"], [role="switch"], [class*="button"], [aria-pressed], [aria-checked]'
     )
   ].filter(visible)
   for (const kw of keywords) {
@@ -2684,6 +2685,7 @@ function findToggleButton(keywords: string[]): HTMLElement | null {
     const explicit = hits.find(
       (el) =>
         el.hasAttribute('aria-pressed') ||
+        el.hasAttribute('aria-checked') ||
         /(^|[\s_-])(toggle|switch)([\s_-]|$)/i.test((el.className || '').toString())
     )
     if (explicit) return explicit
@@ -2694,22 +2696,6 @@ function findToggleButton(keywords: string[]): HTMLElement | null {
   return null
 }
 
-/** 平台按钮是否处于「已激活」态：查常见标记（选中类、aria-pressed、高亮背景） */
-function isToggleActive(el: HTMLElement | null): boolean {
-  if (!el) return false
-  // aria-pressed 是显式状态，优先且正反都采信（DeepSeek 未激活时也有浅色底，
-  // 只靠背景色会把关闭态误判成开启）
-  const pressed = el.getAttribute('aria-pressed')
-  if (pressed === 'true') return true
-  if (pressed === 'false') return false
-  const cls = el.className || ''
-  // 必须按“独立词”匹配：ds-toggle-button 里的 button 含 on，简单 /on/ 会全部误判
-  if (/(^|[\s_-])(active|selected|checked|on)([\s_-]|$)/i.test(cls)) return true
-  const bg = getComputedStyle(el).backgroundColor
-  // 激活态通常带浅色底（非透明、非纯白）
-  return bg !== 'rgba(0, 0, 0, 0)' && bg !== 'transparent' && bg !== 'rgb(255, 255, 255)'
-}
-
 /** 上报两个开关的真实状态（渲染层据此给 chip 上色） */
 function reportToggleStates(): void {
   try {
@@ -2717,8 +2703,8 @@ function reportToggleStates(): void {
     const searchBtn = findToggleButton(['智能搜索', '联网搜索', '搜索', 'Search'])
     send({
       type: 'toggle-state',
-      think: isToggleActive(thinkBtn),
-      search: isToggleActive(searchBtn),
+      think: readToggleState(thinkBtn),
+      search: readToggleState(searchBtn),
       // 页面上是否存在对应开关：纯净模式据此决定要不要显示 chip（适配所有平台）
       thinkAvailable: Boolean(thinkBtn),
       searchAvailable: Boolean(searchBtn)
