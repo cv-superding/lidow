@@ -5,7 +5,7 @@
  * 与 main 的通信：ipcRenderer 直连（沙箱 shim），页面脚本无法访问。
  */
 import { contextBridge, ipcRenderer } from 'electron'
-import { readToggleState } from '@shared/toggleState'
+import { readToggleState } from '../shared/toggleState'
 import type { DomAdapter, OverlayCommand, OverlayEvent, ProjectFolderData } from '@shared/types'
 
 let adapter: DomAdapter | null = null
