@@ -410,7 +410,7 @@ export class AgentLoop {
     if (!text.trim()) return
     const parsed = parseToolCalls(text)
     // 去重：同一条回复会经两条路到达（DOM stream-end 兜底 + 网络层 net-response），
-    // 重复接管会弹两遍提示、执行两遍工具。按「会话 + 归一化文本指纹 + 时间窗」拦掉。
+    // 重复接管会弹两遍提示、执行两遍工具。按「会话 + 用户轮次 + 归一化文本指纹 + 时间窗」拦掉。
     // 入库/比对都使用去掉工具块后的正文：循环自己落盘的 assistant.text 也是 cleanText，
     // 用带工具块的原文比较会永远对不上。
     const normalized = normalizeExternalText(parsed.cleanText || text)
@@ -419,19 +419,20 @@ export class AgentLoop {
     // 不能只看最后一条：循环自己的最终摘要可能已经追加在后面，
     // 而带工具块的上一段回答才是重复上报的那一条。
     const turns = this.deps.store.get(sessionId)?.turns ?? []
-    const recentDuplicate = turns.some(
+    const userIdx = turns.findLastIndex((t) => t.role === 'user')
+    const currentTurns = turns.slice(userIdx + 1)
+    const recentDuplicate = currentTurns.some(
       (t) =>
         t.role === 'assistant' &&
         Date.now() - t.ts < 60_000 &&
         normalizeExternalText(t.text) === normalized
     )
-    // 只拦「刚刚落盘」的同一条回复（网络层先到、DOM 晚到）；很久以前问过同样问题
-    // 得到相同回答时，这是新一轮，不能吞掉。
+    // 只拦本轮刚落盘的回复；连续两次提问可能在同一时间窗内得到相同答案。
     if (recentDuplicate) {
       Logger.info('loop', `忽略已落盘的重复网页回复 session=${sessionId}`)
       return
     }
-    const fingerprint = `${sessionId}:${normalized.length}:${normalized.slice(0, 80)}:${normalized.slice(-80)}`
+    const fingerprint = `${sessionId}:${turns[userIdx]?.id ?? userIdx}:${normalized.length}:${normalized.slice(0, 80)}:${normalized.slice(-80)}`
     const now = Date.now()
     const prev = this.adoptedRecently.get(fingerprint)
     if (prev && now - prev < 15_000) {
@@ -485,8 +486,7 @@ export class AgentLoop {
           Logger.info('loop', `忽略被当成回复的思考片段 session=${sessionId}`)
           return
         }
-        const turns = this.deps.store.get(sessionId)?.turns ?? []
-        const lastAssistant = [...turns].reverse().find((t) => t.role === 'assistant')
+        const lastAssistant = currentTurns.findLast((t) => t.role === 'assistant')
         if (
           lastAssistant &&
           lastAssistant.text.trim() === clean &&
@@ -612,8 +612,12 @@ export class AgentLoop {
     const session = store.get(sessionId)
     if (!session) return
     const turns = session.turns
-    const lastUser = [...turns].reverse().find((t) => t.role === 'user')
-    if (lastUser && lastUser.text.trim() === text) return
+    const userIdx = turns.findLastIndex((t) => t.role === 'user')
+    if (turns[userIdx]?.text.trim() === text) return
+    // 页面快照没有轮次标识，可能仍停在上一问。写入正文或思考前先排除历史残留。
+    const textNorm = normalizeExternalText(text)
+    if (turns.some((t, i) => i < userIdx && t.role === 'assistant' &&
+      (t.text.includes(text) || (textNorm && normalizeExternalText(t.text) === textNorm)))) return
     // 网页抓取常把工具调用块/复制下载残留单独落成一条 assistant 轮次；
     // 这类轮次在纯净模式不显示，思考和文本要补到最近一条真正可见的回复上。
     const artifactOnly = (t: { text: string }): boolean => {
@@ -623,7 +627,7 @@ export class AgentLoop {
       return /^\s*```[\s\S]*?"tool"\s*:/.test(raw)
     }
     let lastIdx = -1
-    for (let i = turns.length - 1; i >= 0; i--) {
+    for (let i = turns.length - 1; i > userIdx; i--) {
       const t = turns[i]!
       if (t.role === 'assistant' && !artifactOnly(t)) {
         lastIdx = i
@@ -667,16 +671,9 @@ export class AgentLoop {
       // 归一化后再判断一次：页面快照会带「已思考/搜索到」前缀并去掉引用角标，
       // 原始字符串对不上，但内容其实是同一条回答，不能重复追加成第二条。
       const ltNorm = normalizeExternalText(lt)
-      const textNorm = normalizeExternalText(text)
       if (ltNorm.length >= 80 && (textNorm.includes(ltNorm) || ltNorm.includes(textNorm))) return
-      // 同一回答已经在更早的轮次里出现过
-      if (
-        turns.some(
-          (t) =>
-            t.role === 'assistant' && t.text.includes(text) && t.text.trim().length >= text.length
-        )
-      )
-        return
+      // 本轮更早的助手消息也可能已经包含该快照。
+      if (turns.some((t, i) => i > userIdx && t.role === 'assistant' && t.text.includes(text))) return
     }
     store.appendTurn(sessionId, {
       id: `turn_${nanoid(8)}`,

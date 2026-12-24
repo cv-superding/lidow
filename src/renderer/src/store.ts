@@ -252,6 +252,8 @@ interface LidowState {
 let bootPromise: Promise<void> | null = null
 /** 会话/标签切换序号：异步 getSession 返回时用来丢弃过期响应 */
 let sessionSeq = 0
+let providersRevision = 0
+let sessionsRevision = 0
 
 /** 工具结果内容签名：工具卡里的内容在完成后不会再变，用来判断能否复用旧轮次对象 */
 function toolResultSig(r: ToolResult): string {
@@ -304,8 +306,10 @@ function mergeTurns(prev: ChatTurn[], next: ChatTurn[]): ChatTurn[] {
 let sessionSyncTimer: ReturnType<typeof setTimeout> | null = null
 let sessionSyncSid = ''
 let sessionSyncStream = ''
-/** 已明确「本轮落盘」的会话：只有它们允许清掉流式块，中途刷新不能清（否则闪） */
-const roundDoneSessions = new Set<string>()
+let sessionSyncRevision = 0
+/** 记录收尾时的流版本：慢请求返回时不能清掉下一轮刚到的片段。 */
+let streamRevision = 0
+const roundDoneSessions = new Map<string, number>()
 
 /**
  * 流式文本/思考的渲染合并：主进程 120–80ms 一条，纯模式每来一条就重排整段对话，
@@ -338,22 +342,25 @@ function scheduleSessionSync(
 ): void {
   sessionSyncSid = sessionId
   sessionSyncStream = streamAtEvent
+  sessionSyncRevision++
   if (sessionSyncTimer) return
   sessionSyncTimer = setTimeout(() => {
     sessionSyncTimer = null
     const sid = sessionSyncSid
     const streamAt = sessionSyncStream
+    const revision = sessionSyncRevision
+    const selection = sessionSeq
     void api
       .getSession(sid)
       .then((sess) => {
+        if (revision !== sessionSyncRevision || selection !== sessionSeq) return
         if (!sess || sess.id !== get().activeSession?.id) return
         const st = get()
-        // 等待期间如果又有新片段进来，说明下一轮已经开始，不能把它清掉
         const streamSettled = st.streamingText === streamAt
-        // 只有主进程明确「本轮已落盘」才清流式块。中途的 session-updated
-        // （页面快照/思考修正/工具结果）如果也清，整段正文会闪一下再回来。
-        const committed = roundDoneSessions.has(sid)
-        if (committed) {
+        // 只有明确落盘且期间没有新流事件才能交接，不能误清尚在等待刷新
+        // 的下一轮正文/思考，也不能让晚到的旧快照覆盖最新会话。
+        const committed = roundDoneSessions.get(sid) === streamRevision
+        if (committed && streamSettled) {
           roundDoneSessions.delete(sid)
           dropPendingChunks()
         }
@@ -368,7 +375,11 @@ function scheduleSessionSync(
       })
       .catch(() => {
         // 会话文件读不到：兜底清掉流式态，避免一直停在「生成中」
-        if (get().streamingText === streamAt) {
+        if (
+          revision === sessionSyncRevision && selection === sessionSeq &&
+          get().activeSession?.id === sid && get().streamingText === streamAt &&
+          roundDoneSessions.get(sid) === streamRevision
+        ) {
           set({
             streamingText: '',
             streamingTps: 0,
@@ -544,16 +555,18 @@ export const useStore = create<LidowState>((set, get) => ({
     set({ view: v, rightOpen: v === 'home' ? get().rightOpen : false })
   },
   requestSettings(section) {
-    set({ view: 'settings', settingsSection: section ?? 'appearance' })
+    set({ view: 'settings', pureView: 'settings', settingsSection: section ?? 'appearance' })
   },
   toggleRight() {
     set({ rightOpen: !get().rightOpen })
   },
   openAux(panel) {
-    set({ auxPanel: panel })
+    set({ view: 'home', pureView: 'home', auxPanel: panel })
   },
   toggleAux(panel) {
-    set({ auxPanel: get().auxPanel === panel ? null : panel })
+    const st = get()
+    const onWorkbench = (st.pureMode ? st.pureView : st.view) === 'home'
+    set({ view: 'home', pureView: 'home', auxPanel: onWorkbench && st.auxPanel === panel ? null : panel })
   },
   closeAux() {
     set({ auxPanel: null })
@@ -569,7 +582,7 @@ export const useStore = create<LidowState>((set, get) => ({
   },
   openReview(files) {
     if (files.length === 0) return
-    set({ auxPanel: 'review', reviewFiles: files, reviewActivePath: files[0]!.path })
+    set({ view: 'home', pureView: 'home', auxPanel: 'review', reviewFiles: files, reviewActivePath: files[0]!.path })
   },
   setReviewFile(path) {
     set({ reviewActivePath: path })
@@ -760,15 +773,26 @@ export const useStore = create<LidowState>((set, get) => ({
 
   async refreshProviders() {
     const project = useProject(get())
+    const revision = ++providersRevision
     // 没有项目也拉一次：空态里要能选平台先进 AI 页面（引导在网页里弹），
     // 主进程对无 projectId 的请求返回内置平台表。
-    set({ providers: await api.listProviders(project?.id ?? '') })
+    const providers = await api.listProviders(project?.id ?? '')
+    const current = useProject(get())
+    if (revision !== providersRevision || current?.id !== project?.id || current?.root !== project?.root) return
+    set({ providers })
   },
 
   async refreshSessions() {
     const project = useProject(get())
-    if (!project) return
-    set({ sessions: await api.listSessions(project.id) })
+    const revision = ++sessionsRevision
+    if (!project) {
+      set({ sessions: [] })
+      return
+    }
+    const sessions = await api.listSessions(project.id)
+    const current = useProject(get())
+    if (revision !== sessionsRevision || current?.id !== project.id || current?.root !== project.root) return
+    set({ sessions })
   },
 
   async createSession(providerId, accountId) {
@@ -1351,10 +1375,7 @@ export const useStore = create<LidowState>((set, get) => ({
       case 'providers-changed': {
         // 网页侧检测到账号名/登录态：刷新平台卡片与账号选择器
         if (e.projectId === get().activeProjectId) {
-          void api
-            .listProviders(e.projectId)
-            .then((providers) => set({ providers }))
-            .catch(() => undefined)
+          void get().refreshProviders().catch(() => undefined)
         }
         break
       }
@@ -1434,6 +1455,8 @@ export const useStore = create<LidowState>((set, get) => ({
         // 子代理/后台会话的思考流不进当前视图（session 过滤，防串台）
         if (e.sessionId !== s.activeSession?.id) break
         set({ pendingReplySessionId: '' })
+        streamRevision++
+        roundDoneSessions.delete(e.sessionId)
         pendingThink = { sessionId: e.sessionId, think: e.think }
         if (!thinkFlushTimer) {
           thinkFlushTimer = setTimeout(() => {
@@ -1449,6 +1472,8 @@ export const useStore = create<LidowState>((set, get) => ({
       case 'turn-chunk':
         if (e.sessionId !== s.activeSession?.id) break
         set({ pendingReplySessionId: '' })
+        streamRevision++
+        roundDoneSessions.delete(e.sessionId)
         pendingStream = { sessionId: e.sessionId, text: e.text, tps: e.tps ?? 0 }
         if (!streamFlushTimer) {
           streamFlushTimer = setTimeout(() => {
@@ -1472,7 +1497,6 @@ export const useStore = create<LidowState>((set, get) => ({
           const taskStatus = { ...st.taskStatus }
           if (!e.running) {
             delete taskStatus[e.sessionId]
-            roundDoneSessions.delete(e.sessionId)
           }
           if (!e.running && e.sessionId === get().activeSession?.id) {
             // 兜底：没收到 round-done 时别让流式块一直挂着。
@@ -1494,9 +1518,9 @@ export const useStore = create<LidowState>((set, get) => ({
         })
         break
       case 'round-done': {
-        dropPendingChunks()
-        roundDoneSessions.add(e.sessionId)
         if (e.sessionId === get().activeSession?.id) {
+          dropPendingChunks()
+          roundDoneSessions.set(e.sessionId, streamRevision)
           scheduleSessionSync(e.sessionId, get().streamingText, get, set)
         }
         break
@@ -1527,13 +1551,9 @@ export const useStore = create<LidowState>((set, get) => ({
         break
       case 'tool-start':
         if (e.sessionId === s.pendingReplySessionId) set({ pendingReplySessionId: '' })
-        void api
-          .getSession(e.sessionId)
-          .then((sess) => {
-            // 必须取最新 activeSession：事件入口的 s 快照在 await 后已经过期
-            if (sess && sess.id === get().activeSession?.id) set({ activeSession: sess })
-          })
-          .catch(() => undefined)
+        if (e.sessionId === get().activeSession?.id) {
+          scheduleSessionSync(e.sessionId, get().streamingText, get, set)
+        }
         break
       case 'tool-confirm-required':
         // 只记录待确认项，不切视图：纯净模式自带内联确认卡（ChatPanel 内），
@@ -1556,7 +1576,7 @@ export const useStore = create<LidowState>((set, get) => ({
       }
       case 'ui-panel': {
         // 悬浮球「打开面板」= 进入纯净模式对话界面（面板语义已废弃，球是唯一入口时此路径必须可用）
-        set({ pureMode: true, pureView: 'home' })
+        get().setPure(true)
         break
       }
       case 'toggle-state':

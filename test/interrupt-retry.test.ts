@@ -116,8 +116,8 @@ describe('网页仍在生成时不得插入重试消息', () => {
 
   it('网页侧用户消息与纯文本回复都同步进会话转录', () => {
     expect(preloadSrc).toContain("type: 'user-message'")
-    expect(preloadSrc).toContain('markOutgoing(text)')
-    expect(preloadSrc).toContain('isOutgoing')
+    expect(preloadSrc).toContain("case 'capture-state'")
+    expect(preloadSrc).not.toContain("exposeInMainWorld('__lidowNet'")
     expect(loopSrc).toContain('网页输入框里直接提问')
     expect(loopSrc).toContain('lastAssistant.text.trim() === clean')
   })

@@ -44,9 +44,11 @@ export class SessionStore {
       }
       if (repaired) this.saveIndex()
     } catch (e) {
-      // 新项目还没有 index.json：正常空索引，不需要告警/重建
+      // index.json 缺失可能只是新项目，也可能是索引被误删；扫描会话文件
+      // 能兼容两种情况，且不会为没有会话的新项目写出多余文件。
       if ((e as NodeJS.ErrnoException).code === 'ENOENT') {
         this.index = new Map()
+        this.rebuildIndexFromFiles()
         return
       }
       // 索引损坏时绝不能直接清空：会话文件还在，必须重建索引，

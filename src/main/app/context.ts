@@ -33,7 +33,7 @@ import {
   showDirectoryPicker
 } from '@main/app/directoryPicker'
 import { isProjectRootAvailable } from '@main/app/projectFs'
-import { applyChromeClientHints, chromeUserAgent, isGoogleAuthUrl } from '@main/app/googleAuth'
+import { chromeUserAgent, isGoogleAuthUrl } from '@main/app/googleAuth'
 import { findSystemBrowser, runSystemBrowserLogin } from '@main/app/systemBrowserLogin'
 import { buildSystemPrompt } from '@main/prompt/build'
 import { registerRuntimeServices } from '@main/dsh/services'
@@ -48,7 +48,6 @@ import type {
   Session,
   SessionMeta
 } from '@shared/types'
-import { HOOKS, buildHookSource } from '@main/providers/hooks'
 
 const DEFAULT_SETTINGS: AppSettings = {
   theme: 'graphite',
@@ -246,7 +245,6 @@ export class AppContext {
   private projectDirs = new Map<string, string>()
   /** webContents → 平台/账号：首次初始化时没有会话绑定，靠它建对话到正确的平台 */
   private wcProviders = new Map<number, { providerId: string; accountId?: string }>()
-  private googleAuthWindows = new Map<number, BrowserWindow>()
   /** 系统浏览器登录一次只跑一个：独立配置不能被两个实例同时占用 */
   private systemLoginBusy = false
   /** 本地删除网页对话进行中的 URL：忽略 overlay 反向回调，避免同名事件重复删/竞态 */
@@ -479,6 +477,10 @@ export class AppContext {
     )
     this.hotkeys.applyAll()
 
+    this.overlay.onCaptureFallback = (sessionId) => this.emit({
+      type: 'notice', sessionId, level: 'warn',
+      message: '原生网络采集暂不可用，已使用低频 DOM 兼容模式（未启用网页网络 hook）'
+    })
     this.overlay.setThinkChunkHandler((sessionId, think) => {
       // 缓存最新累计思考：loop 在回复结束后取走并写入 turn.think（折叠展示）
       if (think) this.thinkBuffers.set(sessionId, think.slice(0, 20_000))
@@ -524,6 +526,13 @@ export class AppContext {
         // 悬浮球左键单击 → 展开对话面板并把窗口提到前台（回归修复：此前无该分支，点击无任何反应）
         this.emit({ type: 'ui-panel', sessionId, panel: 'chat', open: true })
         this.focusWindow()
+        return
+      }
+      if (action === 'system-login') {
+        // 手动入口：应用内登录被 Google 拒绝、或自动同步失败后，从这里重新同步。
+        const wcId = this.overlay.wcIdOfSession(sessionId)
+        const wc = wcId !== undefined ? webContents.fromId(wcId) : undefined
+        if (wc && !wc.isDestroyed()) this.startSystemLogin(wc)
         return
       }
       const level =
@@ -666,8 +675,7 @@ export class AppContext {
         // 绑定会话时按项目判断；尚未绑定（新开网页/新窗口）则显示初始化入口，
         // 让用户能把这个新对话接到当前项目（项目已有历史也允许再开一个）。
         // 新网页/新会话必须给初始化入口；只有当前会话确实已有对话/已初始化才压掉
-        initialized:
-          this.settings.get().pureMode || (session ? this.sessionInitialized(session) : false)
+        initialized: session ? this.sessionInitialized(session) : false
       })
       // 未初始化时把窗口提到前台，引导摆在用户眼前（"强制第一步"）
       if (!root) this.focusWindow()
@@ -818,37 +826,17 @@ export class AppContext {
     win.focus()
   }
 
-  /** 设置变更后刷新已打开网页的 hook 配置（每轮注入开关 / 系统提示词） */
-  refreshProviderHooks(): void {
-    for (const sessionId of this.overlay.boundSessionIds()) {
-      const session = this.sessionOf(sessionId)
-      if (!session) continue
-      const provider = this.providerRegistryOf(session.projectId).get(session.providerId)
-      const spec = provider ? HOOKS[provider.id] : undefined
-      if (!spec) continue
-      void this.overlay.injectHook(
-        sessionId,
-        buildHookSource(
-          spec,
-          this.systemPromptFor(sessionId),
-          this.settings.get().injectSystemPromptEveryTurn
-        )
-      )
-    }
+  /**
+   * Google 对 Electron 嵌入网页有风控（页面直接报「此浏览器或应用可能不安全」）。
+   * 只走系统 Chrome/Edge 登录 + Cookie 同步；应用内窗口对 Google 账号几乎必然失败，
+   * 不再作为兜底（否则用户只会看到一个注定失败的登录框）。
+   */
+  private openGoogleAuthWindow(source: WebContents, _url?: string): void {
+    this.startSystemLogin(source)
   }
 
-  /**
-   * Google 对 Electron 环境有服务端风控：UA/UA-CH 能过登录页，提交邮箱后仍会跳 rejected。
-   * 桌面端优先用系统 Chrome/Edge 完成登录（真实浏览器），再把 Provider Cookie 同步回该分区；
-   * 没有系统浏览器或调试通道不可用时，退回同分区顶层窗口。
-   */
-  private openGoogleAuthWindow(source: WebContents, url: string): void {
-    const existing = this.googleAuthWindows.get(source.id)
-    if (existing && !existing.isDestroyed()) {
-      existing.show()
-      existing.focus()
-      return
-    }
+  /** 用系统浏览器登录并同步当前平台登录态（Google 拦截与悬浮球手动入口共用）。 */
+  private startSystemLogin(source: WebContents): void {
     if (this.systemLoginBusy) {
       this.emit({
         type: 'notice',
@@ -862,11 +850,27 @@ export class AppContext {
     try {
       sourceOrigin = new URL(source.getURL()).origin
     } catch {
-      /* 来源未知时走嵌入窗口 */
+      /* 来源未知：下面提示用户 */
     }
-    const browserPath = sourceOrigin ? findSystemBrowser() : null
+    if (!sourceOrigin) {
+      this.emit({
+        type: 'notice',
+        sessionId: '',
+        level: 'warn',
+        message: '当前网页还没有打开平台首页，无法同步登录态，请刷新页面后重试。'
+      })
+      return
+    }
+    const home = `${sourceOrigin}/`
+    const browserPath = findSystemBrowser()
     if (!browserPath) {
-      this.openEmbeddedGoogleAuthWindow(source, url)
+      this.emit({
+        type: 'notice',
+        sessionId: '',
+        level: 'error',
+        message: '没有找到系统 Chrome 或 Edge，无法完成 Google 登录。请先安装 Chrome/Edge，或用平台的邮箱登录。'
+      })
+      void shell.openExternal(home)
       return
     }
     this.systemLoginBusy = true
@@ -926,131 +930,32 @@ export class AppContext {
           })
           return
         }
-        this.openEmbeddedGoogleAuthWindow(source, url)
+        // 调试通道没起来：把页面交给系统浏览器，登录完成后可从悬浮球再次同步。
+        this.emit({
+          type: 'notice',
+          sessionId: '',
+          level: 'error',
+          message:
+            '未能启动系统浏览器的登录同步通道。已在系统浏览器打开平台首页：登录完成后，在平台页右键悬浮球选「用系统浏览器登录 / 同步登录态」重试。'
+        })
+        void shell.openExternal(home)
       })
       .catch((e) => {
         Logger.warn(
           'auth',
           `系统浏览器 Google 登录异常: ${e instanceof Error ? e.message : String(e)}`
         )
-        this.openEmbeddedGoogleAuthWindow(source, url)
+        this.emit({
+          type: 'notice',
+          sessionId: '',
+          level: 'error',
+          message: '系统浏览器登录同步出错，已在系统浏览器打开平台首页，登录完成后可再次同步。'
+        })
+        void shell.openExternal(home)
       })
       .finally(() => {
         this.systemLoginBusy = false
       })
-  }
-
-  /**
-   * 嵌入窗口兜底：同一 partition 起独立顶层窗口，窗口关闭后重载网页。
-   * Google 可能仍按环境拒绝，主要用于没有系统 Chrome/Edge 的环境。
-   */
-  private openEmbeddedGoogleAuthWindow(source: WebContents, url: string): void {
-    const existing = this.googleAuthWindows.get(source.id)
-    if (existing && !existing.isDestroyed()) {
-      existing.show()
-      existing.focus()
-      return
-    }
-    const win = new BrowserWindow({
-      width: 520,
-      height: 780,
-      show: false,
-      title: 'Google 登录（完成后会自动同步）',
-      autoHideMenuBar: true,
-      backgroundColor: '#ffffff',
-      webPreferences: {
-        session: source.session,
-        contextIsolation: true,
-        nodeIntegration: false,
-        sandbox: true
-      }
-    })
-    win.webContents.setUserAgent(chromeUserAgent())
-    this.googleAuthWindows.set(source.id, win)
-    const reloadSource = (): void => {
-      if (!source.isDestroyed()) {
-        try {
-          source.reload()
-        } catch {
-          /* 页面已关闭 */
-        }
-      }
-      this.focusWindow()
-    }
-    win.on('closed', () => {
-      this.googleAuthWindows.delete(source.id)
-      reloadSource()
-    })
-    let origin = ''
-    try {
-      origin = new URL(source.getURL()).origin
-    } catch {
-      /* 来源未知时只能等用户手动关闭 */
-    }
-    let finished = false
-    const finish = (): void => {
-      if (finished) return
-      finished = true
-      // 等平台把 Set-Cookie 落盘后再关窗口，closed 事件会重载网页
-      setTimeout(() => {
-        if (!win.isDestroyed()) win.close()
-      }, 800)
-    }
-    win.webContents.on('did-navigate', (_event, target) => {
-      try {
-        const u = new URL(target)
-        if (
-          origin &&
-          u.origin === origin &&
-          !/\/(?:auth|login|signin|sign-in|oauth)/i.test(u.pathname)
-        )
-          finish()
-      } catch {
-        /* 忽略无效 URL */
-      }
-    })
-    // 某些网络环境里 Google 仍可能拒绝（策略会动态调整），给出明确退路
-    win.webContents.on('did-finish-load', () => {
-      void win.webContents
-        .executeJavaScript(`(document.body && document.body.innerText || '').slice(0, 2500)`)
-        .then((text) => {
-          if (
-            !/无法登录|可能不安全|browser or app may not be secure|disallowed_useragent/i.test(
-              String(text)
-            )
-          )
-            return
-          Logger.warn('auth', 'Google 登录在独立窗口仍被拒绝')
-          this.emit({
-            type: 'notice',
-            sessionId: '',
-            level: 'warn',
-            message: 'Google 仍拒绝了独立窗口登录，请改用邮箱/验证码登录。'
-          })
-        })
-        .catch(() => undefined)
-    })
-    // 先把 UA 品牌补成真正的 Chrome，再发首个 Google 请求：判定发生在请求到达时。
-    // 必须先有个空白页面，否则 CDP 命令没有 renderer 可执行，会一直挂住。
-    const openAuthPage = async (): Promise<void> => {
-      try {
-        await win.loadURL('about:blank')
-      } catch {
-        /* 空白页加载失败也继续尝试 */
-      }
-      const hinted = await applyChromeClientHints(win.webContents)
-      if (!hinted) Logger.warn('auth', 'UA client hints 覆盖失败，Google 可能仍拒绝登录')
-      if (win.isDestroyed()) return
-      // 先显示再加载：loadURL 可能因重定向 reject，窗口不能因此一直藏着
-      win.show()
-      try {
-        await win.loadURL(url)
-      } catch (e) {
-        Logger.warn('auth', `Google 登录窗口打开失败: ${String(e)}`)
-      }
-    }
-    void openAuthPage()
-    Logger.info('auth', `Google 登录改用独立窗口: ${new URL(url).host}`)
   }
 
   /**
@@ -1247,6 +1152,18 @@ export class AppContext {
     }
   }
 
+  /** 与桌面默认工作台一致。隐藏的 Web 宿主无需运行网页装饰任务。 */
+  private pureView = process.env.LIDOW_WEB_SERVER === '1'
+
+  isPureView(): boolean {
+    return this.pureView
+  }
+
+  setPureView(on: boolean): void {
+    this.pureView = on || process.env.LIDOW_WEB_SERVER === '1'
+    this.overlay.broadcastCmd({ kind: 'view-mode', pure: this.pureView })
+  }
+
   /** 向 webview 下发对应 provider 的 DOM 适配器（bindSession 与 ready 双路径调用） */
   configureOverlay(sessionId: string): void {
     const session = this.sessionOf(sessionId)
@@ -1256,6 +1173,7 @@ export class AppContext {
     this.overlay.sendCmd(sessionId, {
       kind: 'configure',
       sessionId,
+      pure: this.isPureView(),
       adapter: provider.adapter
     })
     // 告诉网页侧有没有工作目录：没有就由 overlay 在页面里弹初始化引导
@@ -1263,30 +1181,17 @@ export class AppContext {
     // 用「会话所属项目」而不是全局 activeProject —— 多项目并行时，
     // 全局值可能指向另一个项目，会让当前会话明明没目录却看不到引导。
     const ownProject = this.projects.find((p) => p.id === session.projectId)
-    // 已有轮次的会话 / 纯净模式（网页被对话面板遮住，弹窗只会藏在后面）不再弹引导。
-    // 新会话在普通视图下仍会提示一次初始化；退出纯净模式会重新下发并补弹。
-    const pure = this.settings.get().pureMode
+    // 真实的初始化状态与展示模式独立，退出纯净模式时无需重配页面。
     this.overlay.sendCmd(sessionId, {
       kind: 'set-project',
       projectRoot: ownProject?.root ?? null,
       // 页面级判断：新窗口/新对话（空会话）即使项目已有历史，也要出初始化入口；
       // 已有 providerUrl/轮次/已发过系统提示词的会话才不再提示。
-      initialized: pure || this.sessionInitialized(session)
+      initialized: this.sessionInitialized(session)
     })
-    // 网络层 hook 由主进程注入主世界（preload 的 webFrame 在隔离世界，hook 不到页面 fetch）。
-    // 同时把系统提示词带进去：用户在网页输入框里自己发消息时，hook 会把它拼进请求体，
-    // 这样 AI 也拿得到工具协议与工作目录（否则它会答「我没有文件系统访问权限」）。
-    const spec = HOOKS[provider.id]
-    if (spec) {
-      void this.overlay.injectHook(
-        sessionId,
-        buildHookSource(
-          spec,
-          this.systemPromptFor(sessionId),
-          this.settings.get().injectSystemPromptEveryTurn
-        )
-      )
-    }
+    // 只观察 Chromium 原生 Network 事件。系统协议仍由 AgentLoop/初始化
+    // 发送到平台输入框，不再改写官网请求体或克隆 response。
+    this.overlay.configureNativeCapture(sessionId, provider.id)
     // 插件网页脚本：登记后按「页面加载完成」时机注入（直接 executeJs 会在
     // 页面加载期打在 about:blank 上静默丢失；刷新后也由 did-finish-load 重放）
     this.overlay.setWebScripts(sessionId, this.webScriptsOf(provider.id))
@@ -2013,7 +1918,7 @@ export class AppContext {
       this.overlay.broadcastCmd({
         kind: 'set-project',
         projectRoot: root,
-        initialized: this.settings.get().pureMode || this.projectInitialized(opened.id)
+        initialized: this.projectInitialized(opened.id)
       })
       // 当前活动会话如果已绑定，顺带重配（hook 的系统提示词要带上新目录）
       if (this.lastSessionId) this.configureOverlay(this.lastSessionId)
@@ -2110,7 +2015,7 @@ export class AppContext {
       initStore.update(sessionId, (x) => ({ ...x, systemPromptSent: true, systemPromptVersion: 3 }))
       this.emit({ type: 'session-updated', sessionId })
       // 初始化完成：询问是否切到纯净模式（已经在纯净模式里就不再重复弹）
-      if (!this.settings.get().pureMode) {
+      if (!this.isPureView()) {
         this.emit({
           type: 'ui-pure-suggestion',
           sessionId,
@@ -2489,9 +2394,8 @@ export class AppContext {
     const store = this.sessionStoreOf(projectId)
     const session = store.get(sessionId)
     if (!session) return
-    // 同一条消息可能因平台重试/重新生成再次进入请求体：同文同窗口只记一次
-    const lastUser = [...session.turns].reverse().find((t) => t.role === 'user')
-    if (lastUser && Date.now() - lastUser.ts < 30_000 && lastUser.text.trim() === text) return
+    // 同一次 Enter / 点击 / submit 已在 preload 合并。不能按文本和时间去重：
+    // 用户可以紧接着再问相同的问题，回复按 user 轮次区分。
     store.appendTurn(sessionId, {
       id: `turn_${nanoid(8)}`,
       role: 'user',

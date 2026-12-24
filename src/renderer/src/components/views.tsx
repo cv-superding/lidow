@@ -3175,8 +3175,8 @@ export function SettingsView(): React.JSX.Element {
             )}
 
             <ToggleRow
-              label="每轮重复注入系统提示词"
-              desc="默认关闭：只在初始化/新会话首条消息发送一次，避免重复占用上下文；平台会清空历史时再打开"
+              label="Lidow 每轮发送系统提示词"
+              desc="默认只在初始化或新会话首次发送时附加。官网输入框直发不会添加提示词；需要项目工具时请先初始化，或从纯净模式发送。"
               checked={s.injectSystemPromptEveryTurn}
               onChange={(v) => patch({ injectSystemPromptEveryTurn: v })}
             />

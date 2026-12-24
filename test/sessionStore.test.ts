@@ -45,6 +45,22 @@ describe('SessionStore', () => {
     expect(reloaded.meta(created.id)?.accountId).toBe('__default__')
   })
 
+  it('index.json 缺失时从会话文件重建，不隐藏历史会话', () => {
+    const dir = tmp()
+    const store = new SessionStore(dir)
+    const created = store.create('proj_x', 'deepseek')
+    const indexPath = join(dir, 'sessions', 'index.json')
+    rmSync(indexPath)
+
+    const reloaded = new SessionStore(dir)
+    expect(reloaded.list()).toHaveLength(1)
+    expect(reloaded.get(created.id)?.id).toBe(created.id)
+
+    const next = reloaded.create('proj_x', 'deepseek')
+    const final = new SessionStore(dir)
+    expect(final.list().map((s) => s.id)).toEqual(expect.arrayContaining([created.id, next.id]))
+  })
+
   it('index.json 损坏时从会话文件重建，不丢历史会话', () => {
     const dir = tmp()
     const store = new SessionStore(dir)

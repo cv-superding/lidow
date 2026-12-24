@@ -505,6 +505,8 @@ export interface OverlayCommand {
     | 'clear'
     | 'stop'
     | 'configure'
+    | 'capture-state'
+    | 'view-mode'
     | 'set-project'
     | 'tool-mask'
     | 'reset-first-run'
@@ -529,8 +531,11 @@ export interface OverlayCommand {
   sessionId?: string
   /** configure：下发当前 provider 的 DOM 适配器 */
   adapter?: DomAdapter
-  /** configure：网络层 hook 源码（注入主世界，拦截 SSE 获取回复，不依赖 DOM） */
-  hookSource?: string
+  /** configure / view-mode：只改变后台页面展示任务，不重置本轮消息监听。 */
+  pure?: boolean
+  /** 原生网络采集的轻量状态；不把回复全文发送回网页。 */
+  captureState?: 'active' | 'idle' | 'unavailable'
+  progressed?: boolean
   /**
    * set-project：当前项目目录（null/空 = 未初始化）。
    * 网页侧据此决定是否显示「初始化项目」引导浮窗 ——

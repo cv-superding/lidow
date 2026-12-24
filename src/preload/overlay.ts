@@ -4,10 +4,13 @@
  *       悬浮球（拖拽 + 右键三层停止菜单）、登录态上报。
  * 与 main 的通信：ipcRenderer 直连（沙箱 shim），页面脚本无法访问。
  */
-import { contextBridge, ipcRenderer } from 'electron'
+import { ipcRenderer } from 'electron'
 import type { DomAdapter, OverlayCommand, OverlayEvent, ProjectFolderData } from '@shared/types'
 
 let adapter: DomAdapter | null = null
+// 纯净模式的网页仍负责发送和停止，但不需要维护用户看不到的装饰。
+let pureView = false
+let lastBackgroundCheck = 0
 /**
  * 主进程可能在本 preload 真正就绪前就下发 configure/set-project（页面加载中），
  * 命令会静默丢失 —— 用户看到的就是「进了 ChatGPT 十几秒都没有初始化入口/悬浮球」。
@@ -173,9 +176,11 @@ function pressEnter(el: Element): void {
     cancelable: true,
     isComposing: false
   }
-  el.dispatchEvent(new KeyboardEvent('keydown', opts))
-  el.dispatchEvent(new KeyboardEvent('keypress', opts))
-  el.dispatchEvent(new KeyboardEvent('keyup', opts))
+  for (const type of ['keydown', 'keypress', 'keyup']) {
+    const event = new KeyboardEvent(type, opts) as KeyboardEvent & { __lidowInternal?: boolean }
+    event.__lidowInternal = true
+    el.dispatchEvent(event)
+  }
 }
 
 /**
@@ -232,6 +237,72 @@ let endTimer: ReturnType<typeof setTimeout> | null = null
 let chunkTimer: ReturnType<typeof setTimeout> | null = null
 /** 合并高频 DOM 变化：流式 token 每次 mutation 都做整段克隆解析会把页面拖卡 */
 let mutationTimer: ReturnType<typeof setTimeout> | null = null
+/** 原生采集只下发无正文的健康信号；只有实际正文/思考进展续期。 */
+const CAPTURE_HEALTH_MS = 1500
+const DOM_CHECK_INTERVAL_MS = 1000
+let captureGenerating = false
+let captureStartedAt: number | null = null
+let captureProgressAt: number | null = null
+let captureExpired = false
+let captureFallbackTimer: ReturnType<typeof setTimeout> | null = null
+let scheduleMessageCheck: (() => void) | null = null
+let pendingDomChunk: string | null = null
+let lastDomChunk = ''
+
+function captureStreamHealthy(): boolean {
+  return captureProgressAt !== null && Date.now() - captureProgressAt < CAPTURE_HEALTH_MS
+}
+
+function resetCaptureState(): void {
+  captureGenerating = false
+  captureStartedAt = null
+  captureProgressAt = null
+  captureExpired = false
+  if (captureFallbackTimer) clearTimeout(captureFallbackTimer)
+  captureFallbackTimer = null
+}
+
+function checkCaptureSilence(): void {
+  captureFallbackTimer = null
+  const activityAt = captureProgressAt ?? captureStartedAt
+  const remaining = activityAt === null ? 0 : activityAt + CAPTURE_HEALTH_MS - Date.now()
+  if (remaining > 0) {
+    captureFallbackTimer = setTimeout(checkCaptureSilence, remaining)
+    return
+  }
+  captureProgressAt = null
+  captureGenerating = false
+  captureExpired = true
+  // 首次进展前也有期限；控制帧不能让失效的请求一直挡住输入、继续发假心跳。
+  // 无后续 mutation 也要主动检查；不能靠低频轮询碰巧发现网络失效。
+  scheduleMessageCheck?.()
+}
+
+function finishCaptureState(): void {
+  resetCaptureState()
+  scheduleMessageCheck?.()
+}
+
+function receiveCaptureState(state: 'active' | 'idle' | 'unavailable', progressed: boolean): void {
+  if (state !== 'active') {
+    finishCaptureState()
+    return
+  }
+  if (captureExpired && !progressed) return
+  captureGenerating = true
+  captureStartedAt ??= Date.now()
+  if (!captureFallbackTimer)
+    captureFallbackTimer = setTimeout(checkCaptureSilence, CAPTURE_HEALTH_MS)
+  // 请求开始/重复控制帧只是生成状态，不能续期，也不能撤销 DOM 的稳定期收尾。
+  if (!progressed) return
+  captureExpired = false
+  captureProgressAt = Date.now()
+  if (endTimer) clearTimeout(endTimer)
+  endTimer = null
+  if (chunkTimer) clearTimeout(chunkTimer)
+  chunkTimer = null
+  pendingDomChunk = null
+}
 /** 最近一次经 lidow 发出去的文本：部分平台把用户消息也匹配进 bubble，不能当回复 */
 let lastSentText = ''
 /** 本轮是否真的出现过新的回复文本：只有流式标志、文本还停在上一轮时不能结束 */
@@ -244,21 +315,6 @@ let baselineReplyText = ''
 let baselineReplyNodes: Element[] = []
 /** 发送前气泡数量：连续两次相同回答时靠条数增长识别（非 ChatGPT） */
 let baselineBubbleCount = 0
-/**
- * 即将/刚刚由 lidow 发进网页的文本：主世界的网络 hook 用它区分
- * 「用户亲手在网页里发的」与「lidow 自己发的（工具观察/重试/初始化）」，
- * 只有前者需要同步回纯净模式。
- */
-let lastOutgoing: { text: string; ts: number } = { text: '', ts: 0 }
-
-function normalizePromptText(text: string): string {
-  return text.replace(/\s+/g, ' ').trim()
-}
-
-function markOutgoing(text: string): void {
-  lastOutgoing = { text: normalizePromptText(text), ts: Date.now() }
-}
-
 /**
  * 取渲染文本。不能挂在离屏宿主上读 innerText：ChatGPT 的 React 页面会对外来
  * 节点做全局观察，插入克隆会把整个 webview 卡死（实测整页 JS 无响应）。
@@ -615,19 +671,31 @@ async function lastThinkText(): Promise<string> {
   return best.slice(0, 20_000)
 }
 
-function scheduleChunk(nextText?: string): void {
+/** DOM 兜底须独立证明不是发送前的历史气泡，不能用网络正文充当基线。 */
+function isBaselineDomReply(text: string): boolean {
+  if (!text || text !== baselineReplyText) return false
+  return isChatGptPage()
+    ? countChatGptReplies() <= baselineReplyCount
+    : countBubbles() <= baselineBubbleCount
+}
+
+function scheduleChunk(text: string): void {
+  pendingDomChunk = text
   if (chunkTimer) return
   chunkTimer = setTimeout(() => {
     chunkTimer = null
-    const text = nextText ?? lastBubbleText()
-    if (text && text !== lastText) {
-      lastText = text
-      send({ type: 'stream-chunk', text })
+    const nextText = pendingDomChunk
+    pendingDomChunk = null
+    if (captureStreamHealthy()) return
+    if (nextText && nextText !== lastDomChunk && !isBaselineDomReply(nextText)) {
+      lastDomChunk = nextText
+      send({ type: 'stream-chunk', text: nextText })
     }
   }, 300)
 }
 
 function finishStream(): void {
+  if (captureStreamHealthy()) return
   // 只有流式标志消失、文本仍是上一轮回答：不能把旧回答当成本轮回复（会重复落盘）
   if (!sawReplyText) {
     streaming = false
@@ -638,12 +706,12 @@ function finishStream(): void {
   let finalText: string
   if (isChatGptPage()) {
     const fresh = chatGptFreshReplyText()
-    // 新版 Workspace 没有 markdown/author-role 节点，网络 hook 的补丁可能只拿到
-    // 残缺片段；收尾时用「ChatGPT 说：」文本块里的完整正文校正。
+    // 新版 Workspace 可能没有 markdown/author-role 节点；
+    // 收尾时用「ChatGPT 说：」文本块里的完整正文校正 DOM 缓冲。
     const domText = chatGptReplyFromText()
-    const hookText = lastText.trim()
+    const bufferedText = lastText.trim()
     finalText =
-      fresh || (domText && (!hookText || domText.length >= hookText.length) ? domText : hookText)
+      fresh || (domText && (!bufferedText || domText.length >= bufferedText.length) ? domText : bufferedText)
   } else {
     finalText = lastBubbleText()
   }
@@ -651,14 +719,25 @@ function finishStream(): void {
     // 正文没同步到（节点重渲染/平台延迟）：让网络层或等待器兜底，绝不发空结束触发重试
     return
   }
+  // 定时器等待期间 DOM 也可能退回旧节点；最终上报前必须再次核对基线。
+  if (isBaselineDomReply(finalText)) {
+    sawReplyText = false
+    resetCaptureState()
+    return
+  }
   lastText = finalText
   lastSentText = ''
   sawReplyText = false
+  resetCaptureState()
   send({ type: 'stream-end', text: finalText })
 }
 
 function watchMessages(): void {
   observer?.disconnect()
+  scheduleMessageCheck = null
+  resetCaptureState()
+  pendingDomChunk = null
+  lastDomChunk = ''
   // 观察器挂载时页面可能已经渲染了历史对话：把它当基线，不能当成「新回复」。
   // 否则一进入会话就会误发 stream-start/end，发送逻辑还会等这个假流结束（首条超时）。
   lastText = lastBubbleText()
@@ -683,6 +762,8 @@ function watchMessages(): void {
   }
   const processMutations = (): void => {
     const flag = isStreaming()
+    // 仍观察停止标志、保留独立心跳；只跳过与健康 SSE 重复的正文克隆/计数。
+    if (captureStreamHealthy()) return
     const chatgpt = isChatGptPage()
 
     // ChatGPT 新版 Workspace：发送后立刻出现空 assistant 回合，
@@ -705,10 +786,9 @@ function watchMessages(): void {
         send({ type: 'stream-start' })
       }
       sawReplyText = true
-      if (text !== lastText) {
-        lastText = text
-        scheduleChunk(text)
-      }
+      lastText = text
+      // 新建 assistant 回合即使与上一轮同文，也须交给本轮独立的 chunk 去重。
+      scheduleChunk(text)
       if (endTimer) clearTimeout(endTimer)
       const scheduled = text
       endTimer = setTimeout(() => {
@@ -728,13 +808,17 @@ function watchMessages(): void {
       return
     }
 
-    // 只有「还没开始流式、文本和上一轮完全相同」时才需要数气泡（连续两次回答相同）。
-    // 每次流式 token 都做选择器查询会拖慢长会话。
+    // lastText 可能已被网络正文覆盖，不能据此把未更新的历史气泡当成新回复。
+    // 仅在文本等于基线时计数；新气泡中的真实相同回答仍能通过。
+    if (isBaselineDomReply(text)) {
+      if (endTimer) clearTimeout(endTimer)
+      endTimer = null
+      streaming = false
+      sawReplyText = false
+      return
+    }
     const sameAsBaseline = Boolean(text) && text === baselineReplyText
-    const bubbleGrew =
-      !streaming && sameAsBaseline && text === lastText
-        ? countBubbles() > baselineBubbleCount
-        : false
+    const bubbleGrew = sameAsBaseline
     const accepted = Boolean(text) && (text !== lastText || (bubbleGrew && sameAsBaseline))
 
     // 只看流式标志不够：思考阶段可能短暂出现停止按钮，文本仍是上一轮回答
@@ -753,7 +837,7 @@ function watchMessages(): void {
       if (accepted) {
         lastText = text
         sawReplyText = true
-        scheduleChunk()
+        scheduleChunk(text)
       }
       if (endTimer) clearTimeout(endTimer)
       if (!flag) {
@@ -775,7 +859,7 @@ function watchMessages(): void {
         lastPageSnapshot = ''
         send({ type: 'stream-start' })
       }
-      scheduleChunk()
+      scheduleChunk(text)
       if (endTimer) clearTimeout(endTimer)
       const scheduled = text
       endTimer = setTimeout(() => {
@@ -784,13 +868,20 @@ function watchMessages(): void {
       }, 1500)
     }
   }
-  observer = new MutationObserver(() => {
-    if (mutationTimer) return
+  let lastDomCheckAt = Date.now()
+  scheduleMessageCheck = () => {
+    // 不能在每次 mutation 里查询停止按钮或创建零延时任务。健康窗口到期会主动唤醒兜底，
+    // 停止命令和心跳仍独立检查真实按钮。
+    if (captureStreamHealthy() || mutationTimer) return
+    const delay = Math.max(0, DOM_CHECK_INTERVAL_MS - (Date.now() - lastDomCheckAt))
     mutationTimer = setTimeout(() => {
       mutationTimer = null
+      if (captureStreamHealthy()) return
+      lastDomCheckAt = Date.now()
       processMutations()
-    }, 150)
-  })
+    }, delay)
+  }
+  observer = new MutationObserver(() => scheduleMessageCheck?.())
   observer.observe(document.body, { childList: true, subtree: true, characterData: true })
 }
 
@@ -803,10 +894,11 @@ async function doSend(text: string): Promise<void> {
     // 用户看到的就是回复还没停、Lidow 却自动冒出一条重试提示。
     // 等 DOM 停止标志/流式状态消失再发；超时则让上层稍后重试。
     const idleDeadline = Date.now() + 20_000
-    while ((isStreaming() || streaming) && Date.now() < idleDeadline) {
+    while ((isStreaming() || streaming || captureGenerating) && Date.now() < idleDeadline) {
       await new Promise((r) => setTimeout(r, 400))
     }
-    if (isStreaming() || streaming) throw new Error('页面仍在生成回复，已暂缓发送')
+    if (isStreaming() || streaming || captureGenerating)
+      throw new Error('页面仍在生成回复，已暂缓发送')
     // 填入 + 读回校验，失败换候选输入框重试（页面存在多个输入框时首查可能命中隐藏元素）
     let filled = false
     let input: Element | null = null
@@ -823,6 +915,9 @@ async function doSend(text: string): Promise<void> {
     // 发送前记下最后一个 AI 气泡的文本/节点/条数（旧回复仍在页面上，不能当新回复处理）。
     // 必须在点击发送之前取：新版 UI 会在点击后立刻插入空的 assistant 回合，
     // 点完再计数会把新回合算进基线，导致回复永远不被识别。
+    resetCaptureState()
+    lastDomChunk = ''
+    pendingDomChunk = null
     const baseline = isChatGptPage() ? chatGptLastReplyText() : lastBubbleText()
     baselineReplyText = baseline
     baselineReplyNodes = isChatGptPage() ? chatGptReplyNodes() : []
@@ -843,8 +938,6 @@ async function doSend(text: string): Promise<void> {
       })
       if (!sendBtn) await new Promise((r) => setTimeout(r, 250))
     }
-    // 点击可能在同一个事件循环里发出请求：标记必须在 click 之前
-    markOutgoing(text)
     if (sendBtn) {
       click(sendBtn)
       sent = true
@@ -901,6 +994,7 @@ function doNewChat(): void {
 }
 
 function doStop(force = false): void {
+  finishCaptureState()
   const flag = adapter ? findFirst(adapter.streamingFlag) : null
   if (flag) {
     click(flag)
@@ -924,6 +1018,7 @@ function doStop(force = false): void {
 // ---------- 悬浮球（三层停止） ----------
 
 const MENU_ACTIONS: { id: string; label: string }[] = [
+  { id: 'system-login', label: '用系统浏览器登录 / 同步登录态' },
   { id: 'show-init', label: '初始化项目 / 切换目录' },
   { id: 'stop-generate', label: '停止生成' },
   { id: 'stop-tool', label: '停止工具' },
@@ -1135,7 +1230,7 @@ function schedulePageSnapshot(delay = 2200): void {
     pageSnapshotTimer = undefined
     if (!isDeepSeekPage() && !isYuanbaoPage()) return
     // 还在生成/搜索时先等，避免把中间态当最终回答
-    if (isStreaming() || streaming) {
+    if (isStreaming() || streaming || captureStreamHealthy()) {
       schedulePageSnapshot(1200)
       return
     }
@@ -1220,7 +1315,7 @@ function ensureFoldBar(): HTMLButtonElement {
  * 纯展示折叠，不修改平台真正发给模型的上下文；用户可一键展开。
  */
 function scanMessageFold(): void {
-  if (!isDeepSeekPage()) return
+  if (pureView || !isDeepSeekPage()) return
   ensureFoldStyles()
   const list = document.querySelector<HTMLElement>('.ds-virtual-list-visible-items')
   if (!list) {
@@ -1478,7 +1573,7 @@ function openChatInPage(url: string): boolean {
 }
 
 function renderProjectFolders(): void {
-  if (!isDeepSeekPage()) return
+  if (pureView || !isDeepSeekPage()) return
   ensureDeepSeekStyles()
   const existing = document.getElementById('lidow-project-folders')
   if (!projectFolders || projectFolders.projects.length === 0) {
@@ -1706,7 +1801,7 @@ function timelineMessages(): HTMLElement[] {
 }
 
 function renderTimeline(): void {
-  if (!isDeepSeekPage()) return
+  if (pureView || !isDeepSeekPage()) return
   ensureDeepSeekStyles()
   const messages = timelineMessages()
   const existing = document.getElementById('lidow-timeline')
@@ -1999,6 +2094,7 @@ setInterval(() => {
     send({ type: 'nav', url, title: pageTitle })
   }
   if (urlChanged) {
+    if (previousUrl) finishCaptureState()
     // 这里绝不因普通 URL 变化重置 dismissed。
     // 反例（实测反复踩中）：初始化发完第一条消息后页面会从 / 跳到 /a/chat/s/<id>，
     // 这是同一次会话的正常跳转。任何基于「URL 变了」的重置都会导致
@@ -2016,7 +2112,13 @@ setInterval(() => {
       renderFirstRun()
     }
   }
-  renderGoogleLoginNotice()
+  // 读取 body.innerText、查找登录按钮和账号名称都会遍历页面。后台仍同步路由，
+  // 但生成时不扫描；空闲时降低频率，返回网页后下一个 tick 自动恢复。
+  if (pureView) {
+    if (captureGenerating || streaming || Date.now() - lastBackgroundCheck < 15_000) return
+    lastBackgroundCheck = Date.now()
+  }
+  if (!pureView) renderGoogleLoginNotice()
   // 平台首屏渲染/路由切换可能把挂到 body 的悬浮球冲掉（配置只下发一次），
   // 每秒补一次，保证「初始化项目 / 切换目录」入口始终可用。
   if (adapter && !document.getElementById('lidow-ball')) setupFloatingBall()
@@ -2049,6 +2151,7 @@ setInterval(() => {
 const dismissedDialogs = new WeakSet<Element>()
 
 function dismissEnvWarnings(): void {
+  if (pureView) return
   try {
     const candidates = document.querySelectorAll<HTMLElement>('div,section,dialog')
     for (const el of candidates) {
@@ -2086,80 +2189,91 @@ window.setInterval(scanMessageFold, 1600)
 // 平台还在生成、但暂时没有新文本（长思考/停顿）时发心跳：
 // 主进程据此重置看门狗与截断宽限，不能把“AI 正在想”误判成卡死并插话。
 setInterval(() => {
-  if (isStreaming() || streaming) send({ type: 'stream-heartbeat' })
+  if (isStreaming() || streaming || captureGenerating) send({ type: 'stream-heartbeat' })
 }, 2000)
 
-// ---------- 网络层 hook（主世界注入）----------
-// 关键：必须在页面主世界执行，才能 hook 到页面自己的 fetch/XHR。
-// preload 处于隔离世界，因此用 webFrame.executeJavaScript 注入。
-/**
- * 网络 hook 上报桥：contextBridge 把 emit 暴露到主世界，
- * 主进程注入的 hook 直接调用 window.__lidowNet.emit(...)。
- * 这是 contextIsolation 下唯一可靠的跨世界通信方式（CustomEvent 不跨世界）。
- */
-let netBridgeReady = false
+// 网页直发只观察 DOM，不改输入、请求体或系统提示词；监听器每页安装一次，读取最新 adapter。
+const composingInputs = new WeakSet<Element>()
+let userSendAction: { input: Element; text: string; internal: boolean } | null = null
+let userSendActionTimer: ReturnType<typeof setTimeout> | null = null
 
-function installNetBridge(): void {
-  if (netBridgeReady) return
-  netBridgeReady = true
-  try {
-    contextBridge.exposeInMainWorld('__lidowNet', {
-      /** 主世界 hook 用它判断这条请求是不是 lidow 自己发的（消费一次标记） */
-      isOutgoing: (text: string): boolean => {
-        const t = normalizePromptText(String(text ?? ''))
-        if (lastOutgoing.text && t === lastOutgoing.text && Date.now() - lastOutgoing.ts < 60_000) {
-          lastOutgoing = { text: '', ts: 0 }
-          return true
-        }
-        return false
-      },
-      emit: (kind: string, detail: Record<string, unknown>) => {
-        try {
-          if (kind === 'stream') {
-            send({
-              type: 'net-stream',
-              text: String(detail.text ?? ''),
-              think: String(detail.think ?? ''),
-              finished: Boolean(detail.finished)
-            })
-          } else if (kind === 'response') {
-            const st =
-              detail.status === 'stopped'
-                ? 'stopped'
-                : detail.status === 'finished'
-                  ? 'finished'
-                  : 'error'
-            const tu = detail.tokenUsage as { accumulatedTokens?: number } | null | undefined
-            send({
-              type: 'net-response',
-              text: String(detail.text ?? ''),
-              status: st,
-              reason: detail.reason === undefined ? undefined : String(detail.reason),
-              tokens: typeof tu?.accumulatedTokens === 'number' ? tu.accumulatedTokens : undefined
-            })
-          } else if (kind === 'error') {
-            send({
-              type: 'net-error',
-              text: String(detail.text ?? ''),
-              reason: String(detail.reason ?? 'unknown')
-            })
-          } else if (kind === 'prompt') {
-            // 用户在网页输入框里亲手发送的消息：同步回纯净模式会话
-            send({ type: 'user-message', text: String(detail.text ?? '') })
-          }
-        } catch {
-          /* 通道关闭 */
-        }
-      }
-    })
-  } catch {
-    /* 已存在（重复 configure）忽略 */
-  }
+function composerFor(target: EventTarget | null, form?: HTMLFormElement): Element | null {
+  return findFirst(adapter?.input ?? [], (input) => form
+    ? form.contains(input) || (input as HTMLInputElement).form === form
+    : target instanceof Node && (input === target || input.contains(target)))
 }
 
-// 顶层立即建立跨世界桥（contextBridge 必须在 preload 同步阶段调用，
-// 放到 configure 里会因 preload 已结束而失效 → hook 拿不到 __lidowNet）
-installNetBridge()
+function observeUserSend(input: Element, internal: boolean): void {
+  const text = input instanceof HTMLInputElement || input instanceof HTMLTextAreaElement
+    ? input.value
+    : (input as HTMLElement).innerText ?? input.textContent ?? ''
+  // 同一动作的 keydown/click/default submit 共用一次记录；下一事件任务允许再次发同文。
+  if (!internal && userSendAction?.input === input &&
+      (userSendAction.internal || userSendAction.text === text)) return
+  if (userSendActionTimer) clearTimeout(userSendActionTimer)
+  userSendAction = { input, text, internal }
+  userSendActionTimer = setTimeout(() => {
+    userSendAction = null
+    userSendActionTimer = null
+  }, 0)
+  if (!internal && text.trim()) send({ type: 'user-message', text })
+}
+
+function internalSendEvent(event: Event): boolean {
+  return (event as Event & { __lidowInternal?: boolean }).__lidowInternal === true
+}
+
+function matchesSendButton(target: EventTarget | null): Element | null {
+  if (!(target instanceof Element)) return null
+  for (const selector of adapter?.send ?? []) {
+    try {
+      const button = target.closest(selector)
+      if (button && visible(button)) return button
+    } catch {
+      /* 适配器可能含有失效的选择器 */
+    }
+  }
+  return null
+}
+
+document.addEventListener('compositionstart', (event) => {
+  const input = composerFor(event.target)
+  if (input) composingInputs.add(input)
+}, true)
+document.addEventListener('compositionend', (event) => {
+  const input = composerFor(event.target)
+  if (input) composingInputs.delete(input)
+}, true)
+document.addEventListener('keydown', (event) => {
+  if (event.key !== 'Enter' || event.shiftKey || event.isComposing || event.keyCode === 229 || event.repeat) return
+  const input = composerFor(event.target)
+  if (!input || composingInputs.has(input)) return
+  observeUserSend(input, internalSendEvent(event))
+}, true)
+document.addEventListener('click', (event) => {
+  if (event.button !== 0) return
+  const button = matchesSendButton(event.target)
+  if (!button || button.matches(':disabled') || button.getAttribute('aria-disabled') === 'true') return
+  const form = (button as HTMLButtonElement).form ?? button.closest('form')
+  const input = form ? composerFor(null, form) : composerFor(document.activeElement) ?? findFirst(adapter?.input ?? [])
+  if (!input || composingInputs.has(input)) return
+  // 共享发送/停止按钮的平台，点击停止不能把尚未发出的草稿当成用户消息。
+  if (!internalSendEvent(event) && isStreaming()) return
+  observeUserSend(input, internalSendEvent(event))
+}, true)
+document.addEventListener('submit', (event) => {
+  if (!(event.target instanceof HTMLFormElement)) return
+  const input = composerFor(null, event.target)
+  if (!input || composingInputs.has(input)) return
+  observeUserSend(input, internalSendEvent(event))
+}, true)
+
+// 保留旧的 DOM 用户消息事件兼容入口；网络正文绝不经主世界事件进入 preload。
+window.addEventListener('lidow:user-message', (event) => {
+  const detail = (event as CustomEvent<{ text?: unknown }>).detail
+  if (typeof detail?.text === 'string' && detail.text.trim())
+    send({ type: 'user-message', text: detail.text })
+})
 
 // ---------- 首次引导（注入 AI 网页，对齐 cuckoo 的 first-time-dialog）----------
 //
@@ -2331,6 +2445,7 @@ function renderFirstRun(): void {
   // 平台自己的「新对话」不受 projectInitialized 压制：旧会话还有历史，
   // 但这条新对话尚未绑定任何 Lidow 会话，必须先提供初始化入口。
   const shouldShow =
+    !pureView &&
     loggedIn &&
     projectKnown &&
     !firstRunDismissed &&
@@ -3075,8 +3190,20 @@ async function selectModel(label: string): Promise<void> {
 
 ipcRenderer.on('lidow:overlay-cmd', (_e, cmd: OverlayCommand) => {
   switch (cmd.kind) {
+    case 'view-mode':
+      pureView = Boolean(cmd.pure)
+      lastBackgroundCheck = Date.now()
+      renderFirstRun()
+      break
+    case 'capture-state':
+      if (!adapter || (cmd.sessionId !== undefined && cmd.sessionId !== currentSessionId)) break
+      if (cmd.captureState === 'active' || cmd.captureState === 'idle' || cmd.captureState === 'unavailable')
+        receiveCaptureState(cmd.captureState, cmd.progressed === true)
+      break
     case 'configure':
       if (cmd.adapter) {
+        if (cmd.pure !== undefined) pureView = cmd.pure
+        lastBackgroundCheck = Date.now()
         adapter = cmd.adapter
         overlayConfigured = true
         currentSessionId = cmd.sessionId ?? ''

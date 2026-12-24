@@ -19,6 +19,7 @@ import { api } from '../api'
 import { waitWebviewWcId, webviewWcId } from '../webviews'
 import { stripCitationMarkers, stripToolArtifacts } from '../textClean'
 import { toolLabel } from '../toolLabels'
+import { canSubmitPrompt } from '../composerState'
 import { ToolCard } from './ToolCard'
 import { PureToolbar } from './TitleBar'
 import type { ChatAttachment, ChatTurn, ModelPickerInfo, SkillMeta, ToolResult } from '@shared/types'
@@ -1438,9 +1439,8 @@ export function ChatPanel({ mode = 'pure' }: { mode?: 'pure' | 'workbench' }): R
   }, [activeSession?.id])
 
   const submit = async (): Promise<void> => {
-    if (busy) return
+    if (!canSubmitPrompt(input, attachments, busy, initializing)) return
     const text = input.trim()
-    if (!text && attachments.length === 0) return
     // 快捷指令模板里的占位符没填就发送，AI 收到的是一句带 {{input}} 的指令
     if (text.includes('{{input}}')) {
       useStore.getState().notice('请先把 {{input}} 替换为具体内容再发送', 'warn')
@@ -2374,7 +2374,7 @@ export function ChatPanel({ mode = 'pure' }: { mode?: 'pure' | 'workbench' }): R
                 title="发送 (Enter)"
                 className="flex h-7 w-7 items-center justify-center rounded-full transition-all duration-[130ms] disabled:opacity-30"
                 style={{ background: 'var(--accent)', color: 'var(--on-accent)' }}
-                disabled={!input.trim() || initializing}
+                disabled={!canSubmitPrompt(input, attachments, busy, initializing)}
                 onClick={() => void submit()}
               >
                 <IconArrowUp size={15} />

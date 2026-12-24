@@ -120,53 +120,87 @@ function EmptyHint({ title, hint }: { title: string; hint?: string }): React.JSX
   )
 }
 
+type FileRequestStatus = 'loading' | 'empty' | 'ready' | 'error'
+
+interface PreviewRequest {
+  projectKey: string
+  path: string
+  status: FileRequestStatus
+  error?: string
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
 function FilesPanel(): React.JSX.Element {
   const project = useActiveProject()
   const fileTree = useStore((s) => s.fileTree)
   const selectedFile = useStore((s) => s.selectedFile)
-  const [loading, setLoading] = useState(false)
   const pid = project?.id ?? ''
   const root = project?.root ?? ''
+  const projectKey = pid ? `${pid}\u0000${root}` : ''
+  const [treeProjectKey, setTreeProjectKey] = useState('')
+  const [viewProjectKey, setViewProjectKey] = useState(projectKey)
+  const [treeStatus, setTreeStatus] = useState<FileRequestStatus>('loading')
+  const [treeError, setTreeError] = useState('')
+  const [previewRequest, setPreviewRequest] = useState<PreviewRequest | null>(null)
+  const treeRequest = useRef(0)
+  const previewSeq = useRef(0)
+  const [collapsedDirs, setCollapsedDirs] = useState<Set<string>>(new Set())
+
+  const isCurrentProject = (key: string): boolean => {
+    const state = useStore.getState()
+    const active = state.projects.find((item) => item.id === state.activeProjectId)
+    return Boolean(active && `${active.id}\u0000${active.root}` === key)
+  }
+
+  const loadTree = (): void => {
+    if (!pid) return
+    const request = ++treeRequest.current
+    setTreeProjectKey(projectKey)
+    setTreeStatus('loading')
+    setTreeError('')
+    useStore.setState({ fileTree: [] })
+    void api
+      .readFileTree(pid, '', 3)
+      .then((tree) => {
+        if (request !== treeRequest.current || !isCurrentProject(projectKey)) return
+        useStore.setState({ fileTree: tree })
+        setTreeStatus(tree.length === 0 ? 'empty' : 'ready')
+      })
+      .catch((error: unknown) => {
+        if (request !== treeRequest.current || !isCurrentProject(projectKey)) return
+        setTreeError(errorMessage(error))
+        setTreeStatus('error')
+      })
+  }
 
   useEffect(() => {
+    setViewProjectKey(projectKey)
     if (!pid) {
+      treeRequest.current++
+      previewSeq.current++
+      setTreeProjectKey('')
+      setTreeStatus('empty')
+      setTreeError('')
+      setPreviewRequest(null)
       useStore.setState({ fileTree: [], selectedFile: null })
       return
     }
-    let alive = true
-    // 切项目立即清空旧树/旧预览，避免新请求返回前还能点到上一个项目的文件
+    // A key includes both project ID and root, since a project can be relocated in place.
     useStore.setState({ fileTree: [], selectedFile: null })
-    setLoading(true)
-    void api
-      .readFileTree(pid, '', 3)
-      .then((tree) => {
-        if (alive) useStore.setState({ fileTree: tree, selectedFile: null })
-      })
-      .catch(() => undefined)
-      .finally(() => {
-        if (alive) setLoading(false)
-      })
-    return () => {
-      alive = false
-    }
-  }, [pid])
-
-  const refresh = (): void => {
-    if (!pid) return
-    setLoading(true)
-    void api
-      .readFileTree(pid, '', 3)
-      .then((tree) => {
-        if (useStore.getState().activeProjectId === pid) useStore.setState({ fileTree: tree })
-      })
-      .catch(() => undefined)
-      .finally(() => setLoading(false))
-  }
-
-  const [collapsedDirs, setCollapsedDirs] = useState<Set<string>>(new Set())
-  useEffect(() => {
+    setPreviewRequest(null)
     setCollapsedDirs(new Set())
-  }, [pid])
+    loadTree()
+    return () => {
+      treeRequest.current++
+      previewSeq.current++
+    }
+  }, [pid, root])
+
+  const refresh = (): void => loadTree()
+
   const toggleDir = (path: string): void => {
     setCollapsedDirs((prev) => {
       const next = new Set(prev)
@@ -176,50 +210,61 @@ function FilesPanel(): React.JSX.Element {
     })
   }
 
-  const openSeq = useRef(0)
   const openFile = (path: string): void => {
     if (!pid) return
-    const seq = ++openSeq.current
+    const seq = ++previewSeq.current
+    setPreviewRequest({ projectKey, path, status: 'loading' })
+    useStore.setState({ selectedFile: { path, content: '' } })
     void api
       .readFileContent(pid, path)
       .then((content) => {
-        // 快速连点两个文件时，旧响应不能覆盖新预览
-        if (seq !== openSeq.current) return
-        if (useStore.getState().activeProjectId !== pid) return
+        if (seq !== previewSeq.current || !isCurrentProject(projectKey)) return
         useStore.setState({ selectedFile: { path, content } })
+        setPreviewRequest({ projectKey, path, status: content.length === 0 ? 'empty' : 'ready' })
       })
-      .catch((e) => useStore.getState().notice(`读取失败：${e instanceof Error ? e.message : String(e)}`, 'error'))
+      .catch((error: unknown) => {
+        if (seq !== previewSeq.current || !isCurrentProject(projectKey)) return
+        setPreviewRequest({ projectKey, path, status: 'error', error: errorMessage(error) })
+      })
   }
+
+  const closePreview = (): void => {
+    previewSeq.current++
+    setPreviewRequest(null)
+    useStore.setState({ selectedFile: null })
+  }
+
+  const currentSelection = project && viewProjectKey === projectKey ? selectedFile : null
+  // FilesView also writes selectedFile; preserve that existing shared-store preview behavior.
+  const currentPreview: PreviewRequest | null = currentSelection
+    ? previewRequest?.projectKey === projectKey && previewRequest.path === currentSelection.path
+      ? previewRequest
+      : { projectKey, path: currentSelection.path, status: currentSelection.content.length === 0 ? 'empty' : 'ready' }
+    : null
 
   const renderNodes = (items: typeof fileTree, depth: number): React.JSX.Element[] =>
     items.map((n) => {
       const isDir = n.type === 'dir'
-      const collapsed = collapsedDirs.has(n.path)
+      const isSelected = currentSelection?.path === n.path
+      const isCollapsed = collapsedDirs.has(n.path)
       return (
         <div key={n.path}>
           <button
             className={`flex w-full items-center gap-1 truncate rounded-[var(--r-sm)] py-[4px] pr-2 text-left text-[11.5px] transition-colors duration-[110ms] ${
-              selectedFile?.path === n.path
-                ? 'bg-[var(--bg-active)]'
-                : 'hover:bg-[var(--bg-hover)]'
+              isSelected ? 'bg-[var(--bg-active)]' : 'hover:bg-[var(--bg-hover)]'
             }`}
             style={{
               paddingLeft: 6 + depth * 12,
-              color:
-                selectedFile?.path === n.path
-                  ? 'var(--text)'
-                  : isDir
-                    ? 'var(--text-body)'
-                    : 'var(--text-dim)'
+              color: isSelected ? 'var(--text)' : isDir ? 'var(--text-body)' : 'var(--text-dim)'
             }}
-            aria-expanded={isDir ? !collapsed : undefined}
+            aria-expanded={isDir ? !isCollapsed : undefined}
             onClick={() => (isDir ? toggleDir(n.path) : openFile(n.path))}
           >
             <span className="flex w-3 shrink-0 justify-center">
               {isDir && (
                 <IconChevronRight
                   size={10}
-                  className={`transition-transform duration-150 ${collapsed ? '' : 'rotate-90'}`}
+                  className={`transition-transform duration-150 ${isCollapsed ? '' : 'rotate-90'}`}
                 />
               )}
             </span>
@@ -228,10 +273,13 @@ function FilesPanel(): React.JSX.Element {
             </span>
             <span className="min-w-0 flex-1 truncate">{n.name}</span>
           </button>
-          {isDir && !collapsed && n.children && renderNodes(n.children, depth + 1)}
+          {isDir && !isCollapsed && n.children && renderNodes(n.children, depth + 1)}
         </div>
       )
     })
+
+  const currentTreeStatus = project && treeProjectKey === projectKey ? treeStatus : project ? 'loading' : 'empty'
+  const currentTree = treeProjectKey === projectKey ? fileTree : []
 
   if (!project) {
     return <EmptyHint title="先打开一个项目" hint="项目打开后可在这里浏览工作区文件" />
@@ -242,38 +290,82 @@ function FilesPanel(): React.JSX.Element {
       <div className="flex h-8 shrink-0 items-center gap-1 border-b px-2" style={{ borderColor: 'var(--border-soft)' }}>
         <IconFolderColor size={14} />
         <span className="truncate text-[11.5px] font-medium">{project.name}</span>
-        {loading && (
+        {currentTreeStatus === 'loading' && (
           <span className="anim-breathe h-1.5 w-1.5 rounded-full" style={{ background: 'var(--accent)' }} />
         )}
         <span className="flex-1" />
         <button className="btn btn-sm btn-ghost btn-icon" title="在资源管理器中打开" onClick={() => void api.revealPath(root)}>
           <IconFolder size={12} />
         </button>
-        <button className="btn btn-sm btn-ghost btn-icon" title="刷新文件树" onClick={refresh}>
+        <button
+          className="btn btn-sm btn-ghost btn-icon"
+          title="刷新文件树"
+          aria-label="刷新文件树"
+          disabled={currentTreeStatus === 'loading'}
+          onClick={refresh}
+        >
           <IconRefresh size={12} />
         </button>
       </div>
-      <div className="max-h-[45%] min-h-[90px] overflow-y-auto px-1 py-1">
-        {fileTree.length === 0 ? (
-          <div className="px-2 py-3 text-[11px]" style={{ color: 'var(--text-hint)' }}>
-            {loading ? '正在读取…' : '目录为空'}
+      <div
+        className="max-h-[45%] min-h-[90px] overflow-y-auto px-1 py-1"
+        role="region"
+        aria-label="项目文件"
+        aria-busy={currentTreeStatus === 'loading'}
+      >
+        {currentTreeStatus === 'loading' && (
+          <div className="px-2 py-3 text-[11px]" style={{ color: 'var(--text-hint)' }} role="status">
+            正在加载文件列表…
           </div>
-        ) : (
-          renderNodes(fileTree, 0)
         )}
+        {currentTreeStatus === 'empty' && (
+          <div className="px-2 py-3 text-[11px]" style={{ color: 'var(--text-hint)' }} role="status">
+            目录为空
+          </div>
+        )}
+        {currentTreeStatus === 'error' && (
+          <div className="flex flex-col items-start gap-2 px-2 py-3 text-[11px]" role="alert">
+            <span>文件列表加载失败：{treeError}</span>
+            <button className="btn btn-sm btn-ghost" onClick={loadTree}>
+              重试加载文件列表
+            </button>
+          </div>
+        )}
+        {currentTreeStatus === 'ready' && renderNodes(currentTree, 0)}
       </div>
-      <div className="min-h-0 flex-1 overflow-auto border-t px-3 py-2" style={{ borderColor: 'var(--border-soft)' }}>
-        {selectedFile ? (
+      <div
+        className="min-h-0 flex-1 overflow-auto border-t px-3 py-2"
+        style={{ borderColor: 'var(--border-soft)' }}
+        role="region"
+        aria-label="文件预览"
+        aria-busy={currentPreview?.status === 'loading'}
+      >
+        {currentSelection && currentPreview ? (
           <>
             <div className="mb-1.5 flex items-center gap-1.5">
               <IconFile size={12} />
-              <span className="truncate font-mono text-[10.5px]" style={{ color: 'var(--text-hint)' }}>
-                {selectedFile.path}
+              <span className="min-w-0 flex-1 truncate font-mono text-[10.5px]" style={{ color: 'var(--text-hint)' }}>
+                {currentSelection.path}
               </span>
+              <button className="btn btn-sm btn-ghost btn-icon" title="关闭文件预览" aria-label="关闭文件预览" onClick={closePreview}>
+                <IconClose size={11} />
+              </button>
             </div>
-            <pre className="whitespace-pre-wrap break-words font-mono text-[11px] leading-[1.65]" style={{ color: 'var(--text-body)' }}>
-              {selectedFile.content}
-            </pre>
+            {currentPreview.status === 'loading' && <div role="status">正在读取文件…</div>}
+            {currentPreview.status === 'error' && (
+              <div className="flex flex-col items-start gap-2 text-[11px]">
+                <div role="alert">文件读取失败：{currentPreview.error}</div>
+                <button className="btn btn-sm btn-ghost" onClick={() => openFile(currentSelection.path)}>
+                  重试读取文件
+                </button>
+              </div>
+            )}
+            {currentPreview.status === 'ready' && (
+              <pre className="whitespace-pre-wrap break-words font-mono text-[11px] leading-[1.65]" style={{ color: 'var(--text-body)' }}>
+                {currentSelection.content}
+              </pre>
+            )}
+            {currentPreview.status === 'empty' && <div role="status" style={{ color: 'var(--text-hint)' }}>文件为空</div>}
           </>
         ) : (
           <EmptyHint title="选择文件预览" hint="上方文件树点击任意文件" />

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../api'
-import { useStore, type ViewId } from '../store'
+import { useStore } from '../store'
+import { WORKSPACE_NAV } from './PureModeShell'
 import {
   RAIL_ICONS,
   IconDiff,
@@ -23,33 +24,20 @@ type Cmd = {
   run: () => void | Promise<void>
 }
 
-const NAV_ORDER: { id: ViewId; label: string }[] = [
-  { id: 'home', label: '工作台' },
-  { id: 'projects', label: '工作区' },
-  { id: 'sessions', label: '会话' },
-  { id: 'files', label: '文件' },
-  { id: 'tasks', label: '任务' },
-  { id: 'skills', label: '技能' },
-  { id: 'agents', label: '子代理' },
-  { id: 'mcp', label: 'MCP' },
-  { id: 'plugins', label: '插件' },
-  { id: 'quick', label: '快捷指令' },
-  { id: 'memory', label: '记忆' },
-  { id: 'knowledge', label: '知识库' },
-  { id: 'audit', label: '审计' },
-  { id: 'settings', label: '设置' }
-]
+const NAV_ORDER = WORKSPACE_NAV.flatMap((group) => group.items)
 
 async function newTask(): Promise<void> {
   const st = useStore.getState()
-  const providerId = st.activeSession?.providerId || st.providers[0]?.id
+  const providerId =
+    st.tabs.find((tab) => tab.id === st.activeTabId)?.providerId ||
+    st.activeSession?.providerId ||
+    st.providers[0]?.id
   if (!providerId) {
     st.notice('请先在「工作台」选择一个平台', 'warn')
     return
   }
-  st.setView('home')
-  st.setPure(true)
-  st.setPureView('home')
+  if (st.pureMode) st.setPureView('home')
+  else st.setView('home')
   // createSession 自己会打开标签；失败时不能再拿旧 activeSession 去重开
   try {
     await st.createSession(providerId)
@@ -129,17 +117,53 @@ export function CommandPalette(): React.JSX.Element | null {
       }
     }))
     const openPanel = (panel: 'files' | 'tasks' | 'terminal' | 'review') => (): void => {
-      const st = useStore.getState()
-      // 管理页不挂载右侧面板：先回对话页再打开
-      if (st.pureMode) st.setPureView('home')
-      st.openAux(panel)
+      useStore.getState().openAux(panel)
     }
     const actions: Cmd[] = [
-      { id: 'new', group: '动作', label: '新建任务', desc: '创建会话并开始对话', icon: IconPlus, kbd: 'Ctrl N', run: newTask },
-      { id: 'files', group: '动作', label: '打开文件面板', desc: '浏览项目文件', icon: IconFile, kbd: 'Ctrl Alt E', run: openPanel('files') },
-      { id: 'tasks', group: '动作', label: '打开侧边任务', desc: '查看 todoWrite 同步的任务', icon: IconList, run: openPanel('tasks') },
-      { id: 'terminal', group: '动作', label: '打开终端', desc: '在右侧运行命令', icon: IconTerminal, kbd: 'Ctrl `', run: openPanel('terminal') },
-      { id: 'review', group: '动作', label: '打开审阅', desc: '查看文件 Diff', icon: IconDiff, kbd: 'Ctrl Shift G', run: openPanel('review') },
+      {
+        id: 'new',
+        group: '动作',
+        label: '新建任务',
+        desc: '创建会话并开始对话',
+        icon: IconPlus,
+        kbd: 'Ctrl N',
+        run: newTask
+      },
+      {
+        id: 'files',
+        group: '动作',
+        label: '打开文件面板',
+        desc: '浏览项目文件',
+        icon: IconFile,
+        kbd: 'Ctrl Alt E',
+        run: openPanel('files')
+      },
+      {
+        id: 'tasks',
+        group: '动作',
+        label: '打开侧边任务',
+        desc: '查看 todoWrite 同步的任务',
+        icon: IconList,
+        run: openPanel('tasks')
+      },
+      {
+        id: 'terminal',
+        group: '动作',
+        label: '打开终端',
+        desc: '在右侧运行命令',
+        icon: IconTerminal,
+        kbd: 'Ctrl `',
+        run: openPanel('terminal')
+      },
+      {
+        id: 'review',
+        group: '动作',
+        label: '打开审阅',
+        desc: '查看文件 Diff',
+        icon: IconDiff,
+        kbd: 'Ctrl Shift G',
+        run: openPanel('review')
+      },
       {
         id: 'pure',
         group: '动作',
@@ -148,7 +172,14 @@ export function CommandPalette(): React.JSX.Element | null {
         icon: IconPure,
         run: () => useStore.getState().setPure(!useStore.getState().pureMode)
       },
-      { id: 'theme', group: '动作', label: '切换主题', desc: '浅色 / 深色', icon: IconBulb, run: toggleTheme }
+      {
+        id: 'theme',
+        group: '动作',
+        label: '切换主题',
+        desc: '浅色 / 深色',
+        icon: IconBulb,
+        run: toggleTheme
+      }
     ]
     return [...actions, ...nav]
   }, [pureMode])
@@ -197,18 +228,26 @@ export function CommandPalette(): React.JSX.Element | null {
 
   return (
     <div
-      className="fixed inset-0 z-[90] flex items-start justify-center px-6 pt-[14vh]"
-      style={{ background: 'rgba(9,12,18,.4)', backdropFilter: 'blur(2px)' }}
+      className="workspace-command-overlay fixed inset-0 z-[90] flex items-start justify-center px-6 pt-[14vh]"
+      style={{ background: 'rgba(9,12,18,.4)' }}
       onMouseDown={() => setOpen(false)}
     >
       <div
         className="w-[620px] max-w-full overflow-hidden rounded-[var(--r-2xl)]"
-        style={{ background: 'var(--surface)', border: '1px solid var(--border)', boxShadow: 'var(--shadow-lg)' }}
+        style={{
+          background: 'var(--surface)',
+          border: '1px solid var(--border)',
+          boxShadow: 'var(--shadow-lg)'
+        }}
         onMouseDown={(e) => e.stopPropagation()}
         role="dialog"
+        aria-modal="true"
         aria-label="命令面板"
       >
-        <div className="flex h-[50px] items-center gap-2.5 border-b px-3.5" style={{ borderColor: 'var(--border-soft)' }}>
+        <div
+          className="flex h-[50px] items-center gap-2.5 border-b px-3.5"
+          style={{ borderColor: 'var(--border-soft)' }}
+        >
           <span style={{ color: 'var(--text-hint)' }}>
             <IconSearch size={16} />
           </span>
@@ -222,18 +261,28 @@ export function CommandPalette(): React.JSX.Element | null {
             style={{ color: 'var(--text)' }}
             aria-label="搜索命令"
           />
-          <span className="rounded-[var(--r-sm)] border px-1.5 py-0.5 text-[10px]" style={{ borderColor: 'var(--border)', color: 'var(--text-hint)' }}>
+          <span
+            className="rounded-[var(--r-sm)] border px-1.5 py-0.5 text-[10px]"
+            style={{ borderColor: 'var(--border)', color: 'var(--text-hint)' }}
+          >
             Esc
           </span>
         </div>
 
-        <div ref={listRef} className="overflow-y-auto p-1.5" style={{ maxHeight: 'min(560px, calc(100vh - 220px))' }}>
+        <div
+          ref={listRef}
+          className="overflow-y-auto p-1.5"
+          style={{ maxHeight: 'min(560px, calc(100vh - 220px))' }}
+        >
           {groups.map((g) => {
             const items = filtered.filter((c) => c.group === g)
             if (items.length === 0) return null
             return (
               <div key={g}>
-                <div className="px-2.5 pb-1 pt-2 text-[10.5px] font-semibold" style={{ color: 'var(--text-hint)' }}>
+                <div
+                  className="px-2.5 pb-1 pt-2 text-[10.5px] font-semibold"
+                  style={{ color: 'var(--text-hint)' }}
+                >
                   {g}
                 </div>
                 {items.map((c) => {
@@ -245,7 +294,10 @@ export function CommandPalette(): React.JSX.Element | null {
                       key={c.id}
                       data-idx={idx}
                       className="flex h-9 w-full items-center gap-2.5 rounded-[var(--r-sm)] px-2.5 text-left text-[12.5px] transition-colors duration-[90ms]"
-                      style={{ background: active ? 'var(--bg-hover)' : 'transparent', color: active ? 'var(--text)' : 'var(--text-body)' }}
+                      style={{
+                        background: active ? 'var(--bg-hover)' : 'transparent',
+                        color: active ? 'var(--text)' : 'var(--text-body)'
+                      }}
                       onMouseEnter={() => setSel(idx)}
                       onClick={() => execute(c)}
                     >
@@ -254,12 +306,18 @@ export function CommandPalette(): React.JSX.Element | null {
                       </span>
                       <span className="min-w-0 flex-1 truncate">{c.label}</span>
                       {c.desc && (
-                        <span className="shrink-0 truncate text-[10.5px]" style={{ color: 'var(--text-hint)', maxWidth: 220 }}>
+                        <span
+                          className="shrink-0 truncate text-[10.5px]"
+                          style={{ color: 'var(--text-hint)', maxWidth: 220 }}
+                        >
                           {c.desc}
                         </span>
                       )}
                       {c.kbd && (
-                        <span className="shrink-0 rounded border px-1.5 py-0.5 text-[9.5px]" style={{ borderColor: 'var(--border)', color: 'var(--text-hint)' }}>
+                        <span
+                          className="shrink-0 rounded border px-1.5 py-0.5 text-[9.5px]"
+                          style={{ borderColor: 'var(--border)', color: 'var(--text-hint)' }}
+                        >
                           {c.kbd}
                         </span>
                       )}
@@ -270,7 +328,10 @@ export function CommandPalette(): React.JSX.Element | null {
             )
           })}
           {filtered.length === 0 && (
-            <div className="px-3 py-6 text-center text-[11.5px]" style={{ color: 'var(--text-hint)' }}>
+            <div
+              className="px-3 py-6 text-center text-[11.5px]"
+              style={{ color: 'var(--text-hint)' }}
+            >
               没有匹配的命令
             </div>
           )}
@@ -278,7 +339,11 @@ export function CommandPalette(): React.JSX.Element | null {
 
         <div
           className="flex gap-3 border-t px-3 py-2 text-[10.5px]"
-          style={{ borderColor: 'var(--border-soft)', background: 'var(--surface-2)', color: 'var(--text-hint)' }}
+          style={{
+            borderColor: 'var(--border-soft)',
+            background: 'var(--surface-2)',
+            color: 'var(--text-hint)'
+          }}
         >
           <span>↑ ↓ 选择</span>
           <span>Enter 执行</span>

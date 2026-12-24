@@ -2,6 +2,7 @@ import { ipcMain, webContents, type WebContents } from 'electron'
 import type { ModelPickerInfo, OverlayCommand, OverlayEvent } from '@shared/types'
 import { Logger } from '@main/infra/log'
 import { quietWindow, remainingSendDelay } from '@main/bridge/sendTiming'
+import { NativeCapture } from './nativeCapture'
 
 const SEND_TIMEOUT_MS = 20_000
 const REPLY_TIMEOUT_MS = 10 * 60_000
@@ -41,10 +42,10 @@ interface Channel {
   thinkBuf?: string
   /** 网络层收到的权威完整文本（DOM 兜底前先等它） */
   netText?: string
+  /** 本轮已有权威终态，忽略页面补绘产生的重复流，直到下一次发送。 */
+  nativeSettled?: boolean
   /** DOM stream-end 兜底 resolve 定时器 */
   domFallbackTimer?: NodeJS.Timeout
-  /** did-finish-load 重注入监听是否已绑定 */
-  hookBound?: boolean
   /** 上一轮的服务端累计 token（accumulated_token_usage 是会话累计值，本轮消耗 = 差值） */
   lastAcc?: number
   /** 最近一次交给等待方的回复文本：迟到的同一段 net-response 不能再接管 */
@@ -259,6 +260,8 @@ export class OverlayManager {
 
   private handleOverlayEvent(sender: WebContents, payload: OverlayEvent): void {
     const ch = this.channelFor(sender)
+    // 网络已经交付了本轮终态。页面补绘（如代码块按钮、引用）不能再次触发接管。
+    if (ch.nativeSettled && payload.type.startsWith('stream-')) return
     switch (payload.type) {
       case 'stream-start':
         ch.streamBuf = ''
@@ -328,7 +331,7 @@ export class OverlayManager {
         for (const r of ch.sendResolvers) r(payload.ok, payload.error)
         ch.sendResolvers.clear()
         break
-      // ---------- 网络层 hook（不依赖 DOM，优先于 DOM 轮询）----------
+      // ---------- 主进程原生网络采集（不依赖网页脚本）----------
       case 'net-stream': {
         // 主世界 SSE 增量：直接把完整文本交给等待方（比 DOM 轮询更准更快）
         ch.streamBuf = payload.text
@@ -336,8 +339,12 @@ export class OverlayManager {
         ch.thinkBuf = payload.think ?? ''
         // 有增量 = 页面仍在生成；把软错误宽限顺延，避免中途插话
         if (payload.text || payload.think) this.rearmErrorGrace(ch)
-        for (const r of ch.chunkResolvers)
-          r(payload.text, this.estimateTps(payload.text.length, ch))
+        const tps = this.estimateTps(payload.text.length, ch)
+        for (const r of ch.chunkResolvers) r(payload.text, tps)
+        if (ch.chunkResolvers.size === 0 && !ch.suppressed) {
+          const sid = this.sessionOfWebContents(sender.id)
+          if (sid) this.onPageStream?.(sid, payload.text, tps)
+        }
         // 思考过程流式上报（纯净模式折叠块显示）
         if (payload.think && !ch.suppressed) {
           const sessionId = this.sessionOfWebContents(sender.id)
@@ -346,6 +353,7 @@ export class OverlayManager {
         break
       }
       case 'net-response': {
+        ch.nativeSettled = payload.status !== 'error'
         ch.streamBuf = payload.text
         if (payload.status === 'stopped') {
           // 网页侧自己停了（用户点了停止/平台中断）：不能当成失败去重试，
@@ -499,6 +507,8 @@ export class OverlayManager {
         // 网页侧直发的用户消息：只记到当前绑定的会话，避免串台。
         // 这是新一轮用户意图，解除“用户已停止”的压制。
         ch.suppressed = false
+        ch.nativeSettled = false
+        ch.lastResolvedText = undefined
         const sessionId = this.sessionOfWebContents(sender.id)
         if (sessionId && payload.text.trim()) this.onPageUserMessage?.(sessionId, payload.text)
         break
@@ -614,8 +624,13 @@ export class OverlayManager {
     // 单绑定不变量：一个 webview 同时只承载一个会话。
     // 换绑时不解除旧会话（此前 renderer 只调 bindSession），sessionOfWebContents
     // 会一直返回最早绑定的会话 —— 导航 URL、思考流、网页输入框回复全部归错会话。
+    const previousWc = this.bindings.get(sessionId)
+    if (previousWc !== undefined && previousWc !== webContentsId) this.stopNativeCapture(previousWc)
     for (const [sid, wcId] of this.bindings) {
-      if (wcId === webContentsId && sid !== sessionId) this.bindings.delete(sid)
+      if (wcId === webContentsId && sid !== sessionId) {
+        this.bindings.delete(sid)
+        this.stopNativeCapture(wcId)
+      }
     }
     const same = this.bindings.get(sessionId) === webContentsId
     this.bindings.set(sessionId, webContentsId)
@@ -624,7 +639,13 @@ export class OverlayManager {
   }
 
   unbindSession(sessionId: string): void {
+    const wcId = this.bindings.get(sessionId)
     this.bindings.delete(sessionId)
+    this.captureWarnings.delete(sessionId)
+    if (wcId !== undefined) {
+      this.captureConfigs.delete(wcId)
+      this.stopNativeCapture(wcId)
+    }
   }
 
   sendCmd(sessionId: string, cmd: OverlayCommand): boolean {
@@ -752,6 +773,7 @@ export class OverlayManager {
     this.startTs.delete(ch.webContentsId)
     // 新请求落地：解除上一次「用户停止」造成的网页事件压制
     ch.suppressed = false
+    ch.nativeSettled = false
     // 新请求落地前清空上一轮的权威文本/错误：DOM 兜底只会用本轮的数据
     this.clearErrorGrace(ch)
     ch.lidowStopped = false
@@ -795,74 +817,87 @@ export class OverlayManager {
     return sendP
   }
 
-  /** 会话 → hook 源码（页面导航/重载后需要重新注入，SPA 内部跳转不会丢） */
-  private hookSources = new Map<string, string>()
-  private hookBoundWc = new Set<number>()
-  /**
-   * (sessionId, wcId) 最近一次注入时间：只用于防短时间重复注入。
-   * 不能像此前那样永久短路 —— 会话 A→B→A 切回时必须重新执行，
-   * 否则页面里的 __lidowSysPrompt__ 还停在上一个会话，网页输入框直发的消息
-   * 会带着错误会话/目录的系统提示词。
-   */
-  private lastHookInject = new Map<string, number>()
+  private nativeCaptures = new Map<number, {
+    sessionId: string
+    providerId: string
+    capture: NativeCapture
+  }>()
+  private captureWarnings = new Set<string>()
+  private captureLifecycle = new Map<number, () => void>()
+  private captureConfigs = new Map<number, { sessionId: string; providerId: string }>()
+  onCaptureFallback?: (sessionId: string) => void
 
-  /**
-   * 向 webview 主世界注入网络层 hook。
-   * executeJavaScript 默认就在主世界执行；页面 reload/导航后主世界脚本会丢失，
-   * 因此同时挂 did-finish-load 重新注入。
-   */
-  async injectHook(sessionId: string, source: string): Promise<boolean> {
-    this.hookSources.set(sessionId, source)
-    // 直接用 binding 里的 webContentsId，不走 channel ——
-    // channels 只在 overlay 主动上报事件时才创建，hook 注入时可能还没建立。
-    let wcId = this.bindings.get(sessionId)
-    for (let i = 0; i < 60 && !wcId; i++) {
-      await new Promise((r) => setTimeout(r, 200))
-      wcId = this.bindings.get(sessionId)
-    }
-    if (!wcId) {
-      Logger.warn('overlay', `injectHook: 会话未绑定 webContents session=${sessionId}`)
-      return false
-    }
+  /** 原生 Network 事件直接进入主进程，不执行网页网络脚本。 */
+  configureNativeCapture(sessionId: string, providerId: string): void {
+    const wcId = this.bindings.get(sessionId)
+    if (wcId === undefined) return
     const target = webContents.fromId(wcId)
-    if (!target || target.isDestroyed()) {
-      Logger.warn('overlay', 'injectHook: webContents 不存在')
-      return false
-    }
-    // 同一 (会话, webview) 短时间内重复 configure 时跳过（防注入风暴）；
-    // 但不能永久跳过 —— 会话切走再切回必须重跑以刷新页面里的系统提示词。
-    const pairKey = `${sessionId}:${wcId}`
-    const last = this.lastHookInject.get(pairKey) ?? 0
-    if (Date.now() - last < 500) return true
-    // 页面每次加载完成后补注（刷新/首次打开都能生效）。
-    // 会话会换绑：闭包里的 sessionId 是首次注入时的旧值，恢复时必须按
-    // 「当前绑到这个 webview 的会话」取源码，否则会把别的会话的提示词注入回来。
-    if (!this.hookBoundWc.has(wcId)) {
-      this.hookBoundWc.add(wcId)
-      target.on('did-finish-load', () => {
-        const currentSid = this.sessionOfWebContents(wcId)
-        const src = currentSid ? this.hookSources.get(currentSid) : undefined
-        if (src) void target.executeJavaScript(src, true).catch(() => undefined)
-      })
-    }
-    for (let i = 0; i < 100; i++) {
-      // webview 可能在此期间被销毁/重建（切平台、重挂载）：失效即止，靠 did-finish-load 或下次 configure 重来
-      if (target.isDestroyed()) return false
-      if (!target.isLoading()) {
-        try {
-          await target.executeJavaScript(source, true)
-          this.lastHookInject.set(pairKey, Date.now())
-          Logger.info('overlay', `hook 注入成功 session=${sessionId} try=${i + 1}`)
-          return true
-        } catch (e) {
-          const msg = e instanceof Error ? e.message : String(e)
-          if (msg.includes('disposed')) return false
-          if (i === 0) Logger.warn('overlay', `hook 注入异常: ${msg}`)
+    if (!target || target.isDestroyed()) return
+    this.captureConfigs.set(wcId, { sessionId, providerId })
+    if (!this.captureLifecycle.has(wcId)) {
+      const onNavigation = (details: Electron.Event<Electron.WebContentsDidStartNavigationEventParams>): void => {
+        if (details.isMainFrame && !details.isSameDocument) this.stopNativeCapture(wcId)
+      }
+      const onReady = (): void => {
+        const config = this.captureConfigs.get(wcId)
+        if (config && this.bindings.get(config.sessionId) === wcId) {
+          this.configureNativeCapture(config.sessionId, config.providerId)
         }
       }
-      await new Promise((r) => setTimeout(r, 200))
+      target.on('did-start-navigation', onNavigation)
+      target.on('dom-ready', onReady)
+      this.captureLifecycle.set(wcId, () => {
+        target.removeListener('did-start-navigation', onNavigation)
+        target.removeListener('dom-ready', onReady)
+      })
     }
-    return false
+    const previous = this.nativeCaptures.get(wcId)
+    if (previous?.sessionId === sessionId && previous.providerId === providerId) return
+    this.stopNativeCapture(wcId)
+    const current = (): boolean =>
+      this.nativeCaptures.get(wcId)?.capture === capture &&
+      this.bindings.get(sessionId) === wcId && !target.isDestroyed()
+    let generating = false
+    const state = (captureState: 'active' | 'idle' | 'unavailable', progressed = false): void => {
+      if (!current()) return
+      if (captureState === 'active' && !generating) {
+        const ch = this.channelFor(target)
+        ch.nativeSettled = false
+        ch.lastResolvedText = undefined
+        ch.netText = undefined
+        ch.netError = undefined
+        ch.thinkBuf = undefined
+        ch.lastActivityAt = Date.now()
+        this.clearErrorGrace(ch)
+      }
+      generating = captureState === 'active'
+      target.send('lidow:overlay-cmd', {
+        kind: 'capture-state', sessionId, captureState, progressed
+      } satisfies OverlayCommand)
+      if (captureState === 'unavailable' && !this.captureWarnings.has(sessionId)) {
+        this.captureWarnings.add(sessionId)
+        this.onCaptureFallback?.(sessionId)
+      }
+    }
+    const capture = new NativeCapture(target, {
+      providerId, sessionId,
+      emit: (event) => {
+        if (current()) this.handleOverlayEvent(target, event)
+      },
+      state
+    })
+    this.nativeCaptures.set(wcId, { sessionId, providerId, capture })
+    void capture.start().catch((error: unknown) => {
+      if (!current()) return
+      Logger.warn('capture', `原生网络读取不可用: ${String(error)}`)
+      state('unavailable')
+    })
+  }
+
+  private stopNativeCapture(webContentsId: number): void {
+    const entry = this.nativeCaptures.get(webContentsId)
+    this.nativeCaptures.delete(webContentsId)
+    entry?.capture.dispose()
   }
 
   /** 等待会话的网页通道就绪（webview 尚未 attach 时轮询，最多 waitMs） */
@@ -1074,8 +1109,14 @@ export class OverlayManager {
 
   /** webview 销毁/导航时清理，挂起的等待以空文本收场（循环侧判空报错） */
   disposeWebContents(webContentsId: number): void {
+    this.stopNativeCapture(webContentsId)
+    this.captureLifecycle.get(webContentsId)?.()
+    this.captureLifecycle.delete(webContentsId)
+    this.captureConfigs.delete(webContentsId)
     const ch = this.channels.get(webContentsId)
     if (ch) {
+      this.clearErrorGrace(ch)
+      if (ch.domFallbackTimer) clearTimeout(ch.domFallbackTimer)
       for (const r of ch.replyResolvers) r('')
       ch.replyResolvers.clear()
       ch.chunkResolvers.clear()

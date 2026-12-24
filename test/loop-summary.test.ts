@@ -223,6 +223,43 @@ describe('重启后的最终回答恢复', () => {
     expect(session().turns[1]!.text).toBe('郑州今天晴，25/9℃。')
   })
 
+  it('不同用户轮次可连续收到同文回复，每轮的双渠道上报只落盘一次', async () => {
+    const { loop, session, addTurn } = makeHarness()
+    for (const id of ['u1', 'u2']) {
+      addTurn({ id, role: 'user', text: '再确认一次', ts: Date.now(), status: 'done' })
+      await loop.adoptExternalReply('sess_1', '已确认。')
+      await loop.adoptExternalReply('sess_1', '已确认')
+    }
+    expect(session().turns.map((t) => [t.role, t.text])).toEqual([
+      ['user', '再确认一次'], ['assistant', '已确认。'],
+      ['user', '再确认一次'], ['assistant', '已确认。']
+    ])
+  })
+
+  it('第二个问题的扩展答案只替换本轮前缀，不回写上一轮', async () => {
+    const { loop, session, addTurn } = makeHarness()
+    addTurn({ id: 'u1', role: 'user', text: '第一问', ts: Date.now(), status: 'done' })
+    await loop.adoptExternalReply('sess_1', '今天晴')
+    addTurn({ id: 'u2', role: 'user', text: '第二问', ts: Date.now(), status: 'done' })
+    await loop.adoptExternalReply('sess_1', '今天晴，明天雨')
+    await loop.adoptExternalReply('sess_1', '今天晴，明天雨，记得带伞。')
+    expect(session().turns.map((t) => t.text)).toEqual([
+      '第一问', '今天晴', '第二问', '今天晴，明天雨，记得带伞。'
+    ])
+  })
+
+  it('新问题后的过期快照不补成新回复或改写旧思考，新快照只补当前轮', () => {
+    const { loop, session, addTurn } = makeHarness()
+    addTurn({ id: 'u1', role: 'user', text: '第一问', ts: Date.now(), status: 'done' })
+    addTurn({ id: 'a1', role: 'assistant', text: '今天晴。', ts: Date.now(), status: 'done' })
+    addTurn({ id: 'u2', role: 'user', text: '第二问', ts: Date.now(), status: 'done' })
+    loop.syncExternalReply('sess_1', '已思考（用时 1 秒）今天晴', '过期的思考')
+    expect(session().turns).toHaveLength(3)
+    expect(session().turns[1]?.think).toBeUndefined()
+    loop.syncExternalReply('sess_1', '今天晴。明天雨。')
+    expect(session().turns.map((t) => t.text)).toEqual(['第一问', '今天晴。', '第二问', '今天晴。明天雨。'])
+  })
+
   it('快照是用户消息时不会误记成 AI 回答', () => {
     const { loop, session, addTurn } = makeHarness()
     addTurn({ id: 'u1', role: 'user', text: '郑州的', ts: Date.now(), status: 'done' })

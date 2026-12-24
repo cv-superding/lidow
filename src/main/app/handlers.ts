@@ -19,6 +19,7 @@ import { BUILT_IN_PROVIDERS } from '@main/providers/registry'
 import { runTerminal } from '@main/tools/terminal'
 import { deleteWebChat as removeWebChat } from '@main/bridge/webChatDelete'
 import { deleteChatsInHiddenPage } from '@main/bridge/webChatDeleteHidden'
+import { acquireDebugger } from '@main/bridge/debuggerLease'
 import { parentWindowFor, showDirectoryPicker } from '@main/app/directoryPicker'
 import { isProjectRootAvailable } from '@main/app/projectFs'
 import { readTextCapped } from '@main/tools/fs'
@@ -139,12 +140,9 @@ async function attachFilesToWebInput(wcId: number, filePaths: string[]): Promise
     )
     .catch(() => 0)) as number
   if (!inputCount) throw new Error('网页输入区没有文件上传入口，请先在 AI 页面点一次附件按钮')
-  let attached = false
+  let debuggerLease: ReturnType<typeof acquireDebugger> | undefined
   try {
-    if (!wc.debugger.isAttached()) {
-      wc.debugger.attach('1.3')
-      attached = true
-    }
+    debuggerLease = acquireDebugger(wc.debugger)
     const doc = (await wc.debugger.sendCommand('DOM.getDocument', { depth: 1 })) as {
       root?: { nodeId?: number }
     }
@@ -170,11 +168,7 @@ async function attachFilesToWebInput(wcId: number, filePaths: string[]): Promise
     } catch {
       /* 页面已关闭 */
     }
-    try {
-      if (attached && wc.debugger.isAttached()) wc.debugger.detach()
-    } catch {
-      /* 已断开 */
-    }
+    debuggerLease?.release()
   }
   await new Promise((r) => setTimeout(r, ATTACH_SETTLE_MS))
 }
@@ -235,8 +229,7 @@ export function registerHandlers(
     ctx.settings.set(next)
     ctx.hotkeys.applyAll()
     applyNativeTheme(next.theme)
-    // 每轮注入开关/系统提示词变化后，已经打开的网页 hook 立即生效
-    ctx.refreshProviderHooks()
+    // 系统提示词由下一次 Agent 发送时读取；普通设置变更不重置正在生成的页面。
     hooks?.onSettingsChanged?.()
     return next
   })
@@ -1124,6 +1117,8 @@ export function registerHandlers(
     'syncProjectToWebview',
     (webContentsId: number, adapter?: unknown, providerId?: string, accountId?: string) => {
       const id = Number(webContentsId)
+      // 不允许迟到的空标签同步覆盖已绑定会话的平台和适配器。
+      if (ctx.overlay.sessionOfWebContents(id)) return true
       if (providerId)
         ctx.registerWebviewProvider(
           id,
@@ -1139,7 +1134,9 @@ export function registerHandlers(
           ? ctx.providerRegistryOf(ctx.activeProject()!.id).get(String(providerId))?.adapter
           : BUILT_IN_PROVIDERS.find((p) => p.id === String(providerId))?.adapter
       }
-      if (ad) ctx.overlay.sendCmdToWebContents(id, { kind: 'configure', adapter: ad })
+      if (ad) ctx.overlay.sendCmdToWebContents(id, {
+        kind: 'configure', adapter: ad, pure: ctx.isPureView()
+      })
       const project = ctx.activeProject()
       const root = project?.root ?? null
       // 没有绑定会话 = 新开的网页/新窗口：即使项目已有历史，也给一个初始化入口，
@@ -1148,7 +1145,7 @@ export function registerHandlers(
       return ctx.overlay.sendCmdToWebContents(id, {
         kind: 'set-project',
         projectRoot: root,
-        initialized: ctx.settings.get().pureMode
+        initialized: false
       })
     }
   )
@@ -1245,9 +1242,8 @@ export function registerHandlers(
   )
   R('setPureMode', (on: boolean) => {
     ctx.settings.set({ pureMode: Boolean(on) })
-    // 退出纯净模式后重新评估首次引导：纯净模式下网页被对话面板遮住，
-    // 弹窗只会藏在后面；退出后新会话需要正常提示一次初始化。
-    if (ctx.lastSessionId) ctx.configureOverlay(ctx.lastSessionId)
+    // 只切换后台展示任务，不重装适配器、重读历史或重放插件脚本。
+    ctx.setPureView(Boolean(on))
   })
   R('checkUpdate', (manual?: boolean) => ctx.updateCheck(Boolean(manual)))
   R('getUpdateState', () => import('@main/app/platform').then((m) => m.getUpdateState()))

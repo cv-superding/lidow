@@ -143,8 +143,13 @@ async function waitForDevTools(
 ): Promise<{ port: number; wsUrl: string } | null> {
   const portFile = join(profileDir, 'DevToolsActivePort')
   const deadline = Date.now() + timeoutMs
+  const startedAt = Date.now()
   while (Date.now() < deadline) {
-    if (child.exitCode !== null) return null
+    // Windows 上 Chrome 可能把启动交给同配置下已在运行的实例后自己退出（hand-off）。
+    // 只要配置目录里还有活着的调试端口就继续用，不能只看启动进程的退出码。
+    if (child.exitCode !== null && Date.now() - startedAt > 4000) {
+      if (!existsSync(portFile)) return null
+    }
     try {
       if (existsSync(portFile)) {
         const [portText, path = ''] = readFileSync(portFile, 'utf8').split(/\r?\n/)
@@ -279,35 +284,6 @@ function toElectronCookie(cookie: BrowserCookie): CookiesSetDetails {
   }
 }
 
-/**
- * 清掉系统配置里该平台的旧登录态：残留的 auth.openai.com session/state 会让
- * chatgpt.com 一打开就续上旧 OAuth 流程（可能正是被 Google 标记的那一条）。
- * 只清平台相关域，Google 登录态保留，省去重新输入密码。
- */
-async function clearProviderSession(cdp: Cdp, host: string): Promise<void> {
-  const origins = new Set<string>()
-  for (const domain of relatedDomainsFor(host)) {
-    origins.add(`https://${domain}`)
-    origins.add(`https://auth.${domain}`)
-    origins.add(`https://www.${domain}`)
-  }
-  // 远程调试让 Chrome 被 Google 标记过，旧 Google 会话可能一起被标记；
-  // 清掉后重新登录，最多多过一次验证码，但不会继承被拒状态。
-  if (!isGoogleDomain(host)) {
-    origins.add('https://accounts.google.com')
-    origins.add('https://www.google.com')
-    origins.add('https://google.com')
-    origins.add('https://accounts.youtube.com')
-  }
-  for (const origin of origins) {
-    try {
-      await cdp.send('Storage.clearDataForOrigin', { origin, storageTypes: 'cookies' })
-    } catch {
-      /* 清不掉也不阻塞登录 */
-    }
-  }
-}
-
 async function readCookies(cdp: Cdp): Promise<BrowserCookie[]> {
   const result = await cdp.send<{ cookies: BrowserCookie[] }>('Storage.getCookies')
   return result.cookies ?? []
@@ -326,6 +302,25 @@ function sessionCookies(
       shouldTransferCookie(c.domain, sourceHost) &&
       pattern.test(c.name)
   )
+}
+
+/** 某个平台在系统浏览器里已经算「登录成功」的 Cookie（供主进程和测试共用） */
+export function pickSessionCookies(
+  cookies: BrowserCookie[],
+  sourceHost: string
+): BrowserCookie[] {
+  return sessionCookies(cookies, relatedDomainsFor(sourceHost), sourceHost)
+}
+
+async function devToolsAlive(port: number): Promise<boolean> {
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/json/version`, {
+      signal: AbortSignal.timeout(1500)
+    })
+    return res.ok
+  } catch {
+    return false
+  }
 }
 
 function cookieKey(cookie: BrowserCookie): string {
@@ -418,13 +413,23 @@ export async function runSystemBrowserLogin(opts: {
   let browserClosed = false
   try {
     cdp = await Cdp.connect(wsUrl)
-    await clearProviderSession(cdp, sourceHost)
+    // 不主动清登录态：这份浏览器配置是持久的，清掉会逼用户每次重走 Google 验证，
+    // 反复验证本身就是最常见的触发风控的原因。已有登录态直接同步。
     const initial = sessionCookies(await readCookies(cdp), domains, sourceHost)
+    if (initial.length > 0) {
+      const imported = await importCookies(cdp, opts.session, domains, sourceHost)
+      if (imported > 0) {
+        browserClosed = true
+        await cdp.send('Browser.close').catch(() => child.kill())
+        Logger.info('auth', `复用系统浏览器已有登录态，同步 ${imported} 个 Cookie`)
+        return 'synced'
+      }
+    }
     const baseline = new Set(initial.map(cookieKey))
     let baselineSyncAt = initial.length > 0 ? Date.now() : 0
 
-    // 从平台首页重新发起登录：不复用旧 OAuth URL（其中的 dsh 可能已被 Google 标记）
-    const startUrl = `https://${sourceHost}/`
+    // 从平台首页重新发起登录，保留来源协议和端口（自定义平台可能是 http 或非标端口）
+    const startUrl = `${opts.sourceOrigin.replace(/\/+$/, '')}/`
     const created = await cdp.send<{ targetId: string }>('Target.createTarget', { url: startUrl })
     try {
       const all = await cdp.send<{
@@ -445,7 +450,8 @@ export async function runSystemBrowserLogin(opts: {
     const deadline = Date.now() + 10 * 60 * 1000
     while (Date.now() < deadline) {
       await sleep(1800)
-      if (child.exitCode !== null) {
+      // 用户手动关掉浏览器才算中止；启动进程退出但端口仍活着是 hand-off，不算。
+      if (!(await devToolsAlive(port))) {
         Logger.warn('auth', '系统浏览器在登录完成前被关闭')
         return 'aborted'
       }
