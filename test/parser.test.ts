@@ -26,6 +26,59 @@ describe('parseToolCalls', () => {
     expect(r.malformed).toHaveLength(0)
   })
 
+  it.each(['null', 'false', '42', '"text"', '[{"tool":"ignored"}]', '', '{"tool":}'])(
+    '声明块内容为 %j 时只记录坏块，并保留前后合法项和正文',
+    (raw) => {
+      const reply = [
+        '前文',
+        '```lidow\n{"tool":"first"}\n```',
+        '```lidow', raw, '```',
+        '中间文本',
+        '```lidow\n{"tool":"second"}\n```',
+        '后文'
+      ].join('\n')
+      const r = parseToolCalls(reply)
+      expect(r.calls.map((c) => c.name)).toEqual(['first', 'second'])
+      expect(r.malformed).toEqual([`${raw}\n`])
+      expect(r.cleanText).toBe('前文\n\n\n中间文本\n\n后文')
+    }
+  )
+
+  it('单个声明的 null 只记入 malformed，普通 JSON 示例原样保留', () => {
+    const example = '```json\nnull\n```\n```json\n{"tool":}\n```'
+    const r = parseToolCalls([example, '```lidow\nnull\n```'].join('\n'))
+    expect(r.calls).toHaveLength(0)
+    expect(r.malformed).toEqual(['null\n'])
+    expect(r.cleanText).toBe(example)
+  })
+
+  it('只移除匹配位置的工具块，保留普通代码块之间的同文示例', () => {
+    const example = '```text\n示例\n```\n{"tool":"sample"}\n```text\n说明\n```'
+    const r = parseToolCalls([example, '正文', '```\n{"tool":"sample"}\n```', '后文'].join('\n'))
+    expect(r.calls.map((c) => c.name)).toEqual(['sample'])
+    expect(r.cleanText).toBe(`${example}\n正文\n\n后文`)
+  })
+
+  it.each([
+    '````markdown\n```lidow\n{"tool":"sample"}\n```\n````',
+    '~~~~md\n```tool\n{"tool":"sample"}\n```\n~~~~',
+    '```xml\n<invoke name="example">{"tool":"sample"}</invoke>\n```',
+    '```ts\nconst config = {"tool":"sample"}\n```',
+    '```json\n{"config":{"tool":"sample"}}\n```',
+    '```tool-example\n说明\n```'
+  ])('文档围栏及其嵌套示例不是协议块，不能影响后续调用：%s', (code) => {
+    const parsed = parseToolCalls(code + '\n```lidow\n{"tool":"outside"}\n```')
+    expect(parsed.calls.map((c) => c.name)).toEqual(['outside'])
+    expect(parsed.malformed).toEqual([])
+    expect(parsed.cleanText).toBe(code)
+  })
+
+  it.each(['', 'json', 'lidow', 'tool'])('保留 %j 围栏中原本支持的顶层调用', (info) => {
+    const parsed = parseToolCalls(['```' + info, '{"input":{"note":"文本"},"tool":"outside",}', '```'].join('\n'))
+    expect(parsed.calls).toMatchObject([{ name: 'outside', input: { note: '文本' } }])
+    expect(parsed.cleanText).toBe('')
+  })
+
   it('容忍尾逗号', () => {
     const reply = '```lidow\n{"tool":"read","input":{"path":"a",}}\n```'
     const r = parseToolCalls(reply)

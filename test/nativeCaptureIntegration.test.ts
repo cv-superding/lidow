@@ -15,6 +15,7 @@ vi.mock('electron', () => ({
 vi.mock('@main/bridge/nativeCapture', () => ({
   NativeCapture: class {
     start = vi.fn().mockResolvedValue(undefined)
+    discardPending = vi.fn()
     dispose = vi.fn()
     constructor(_target: unknown, options: typeof mocks.captures[number]['options']) {
       mocks.captures.push({ options, start: this.start, dispose: this.dispose })
@@ -58,6 +59,31 @@ describe('原生网络采集接入', () => {
     expect(target.send).toHaveBeenCalledWith('lidow:overlay-cmd', {
       kind: 'capture-state', sessionId: 'sess_a', captureState: 'active', progressed: true
     })
+  })
+
+  it('长回复不重复发送未变的思考，等长更正和新一轮的同文思考仍要上报', () => {
+    const manager = new OverlayManager()
+    const onStream = vi.fn()
+    const onThink = vi.fn()
+    manager.onPageStream = onStream
+    manager.setThinkChunkHandler(onThink)
+    manager.bindSession('sess_a', 7)
+    manager.configureNativeCapture('sess_a', 'deepseek')
+    const capture = mocks.captures[0]!.options
+    const think = '分析'.repeat(5000)
+    capture.state('active', false)
+    for (let i = 1; i <= 288; i++) {
+      capture.emit({ type: 'net-stream', text: '答'.repeat(i), think, finished: false })
+    }
+    expect(onStream).toHaveBeenCalledTimes(288)
+    expect(onThink.mock.calls.length).toBe(1)
+    const edited = '修正' + think.slice(2)
+    capture.emit({ type: 'net-stream', text: '完成', think: edited, finished: true })
+    expect(onThink).toHaveBeenLastCalledWith('sess_a', edited)
+    capture.state('idle')
+    capture.state('active', false)
+    capture.emit({ type: 'net-stream', text: '', think: edited, finished: false })
+    expect(onThink.mock.calls.length).toBe(3)
   })
 
   it('换绑后销毁旧采集器，迟到事件不能落入新会话', () => {

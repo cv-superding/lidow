@@ -146,6 +146,7 @@ export class NativeStream {
     this.data = []
     this.event = ''
     if (!payload.trim()) return
+    if (event === 'error') { this.fail('server_error'); return }
     if (payload.trim() === '[DONE]') { this.complete(); return }
     let parsed: unknown
     try { parsed = JSON.parse(payload) } catch {
@@ -154,7 +155,7 @@ export class NativeStream {
     }
     if (!parsed || typeof parsed !== 'object') return
     const frame = parsed as { error?: unknown; type?: unknown }
-    if (event === 'error' || frame.error || frame.type === 'error') {
+    if (frame.error || frame.type === 'error') {
       this.fail('server_error')
       return
     }

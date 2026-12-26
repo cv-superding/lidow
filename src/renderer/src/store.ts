@@ -23,8 +23,7 @@ import type {
   MarketPlugin,
   McpServerConfig,
   ChatAttachment,
-  ChatTurn,
-  ToolResult
+  ChatTurn
 } from '@shared/types'
 
 /** 右侧工具侧栏的面板（对齐 Qoder：文件 / 任务 / 终端 / 审阅） */
@@ -238,6 +237,7 @@ interface LidowState {
   setTabWcId(tabId: string, wcId: number): void
   sendPrompt(text: string, attachments?: ChatAttachment[]): Promise<void>
   stop(level: 'generate' | 'tool' | 'auto-loop' | 'all'): Promise<void>
+  stopAll(): Promise<void>
   answerConfirm(ok: boolean): Promise<void>
   notice(message: string, level?: 'info' | 'warn' | 'error'): void
   scheduleNoticeRemoval(ts: number): void
@@ -252,64 +252,79 @@ interface LidowState {
 let bootPromise: Promise<void> | null = null
 /** 会话/标签切换序号：异步 getSession 返回时用来丢弃过期响应 */
 let sessionSeq = 0
+let sendRevision = 0
+let projectRevision = 0
+let projectBroadcast: Promise<void> | null = null
 let providersRevision = 0
 let sessionsRevision = 0
 
-/** 工具结果内容签名：工具卡里的内容在完成后不会再变，用来判断能否复用旧轮次对象 */
-function toolResultSig(r: ToolResult): string {
-  const d = r.display
-  let displaySize = 0
-  if (d?.kind === 'diff') displaySize = d.patch.length
-  else if (d?.kind === 'terminal') displaySize = d.output.length
-  else if (d?.kind === 'text') displaySize = d.text.length
-  else if (d?.kind === 'table') displaySize = d.rowCount
-  else if (d?.kind === 'files') displaySize = d.files.length
-  else if (d?.kind === 'image' || d?.kind === 'binary') displaySize = d.size
-  return `${r.callId}|${r.name}|${r.ok ? 1 : 0}|${r.output.length}|${d?.kind ?? ''}|${displaySize}`
+/** 附件和工具卡是会话 JSON 中的普通数组/对象。等长的输出、图片和补丁也可能被更正。 */
+function sameDetail(a: unknown, b: unknown): boolean {
+  if (a === b) return true
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false
+  if (Array.isArray(a)) {
+    return Array.isArray(b) && a.length === b.length && a.every((item, i) => sameDetail(item, b[i]))
+  }
+  if (Array.isArray(b)) return false
+  const keys = Object.keys(a)
+  if (keys.length !== Object.keys(b).length) return false
+  for (const key of keys) {
+    if (!Object.hasOwn(b, key) || !sameDetail((a as Record<string, unknown>)[key], (b as Record<string, unknown>)[key])) {
+      return false
+    }
+  }
+  return true
 }
 
-/** 轮次内容签名：会话刷新后用它判断这一轮是否真的变了 */
-function turnSig(t: ChatTurn): string {
-  return [
-    t.id,
-    t.role,
-    t.status,
-    t.text,
-    t.think ?? '',
-    t.tps ?? 0,
-    t.attachments?.length ?? 0,
-    (t.toolResults ?? []).map(toolResultSig).join(',')
-  ].join('\u0000')
+/** 已匹配 id。直接比较字符串，避免为每条历史拼接两份含正文和思考的长签名。 */
+function sameTurn(a: ChatTurn, b: ChatTurn): boolean {
+  return a === b || (
+    a.role === b.role && a.status === b.status && a.ts === b.ts && a.tps === b.tps &&
+    a.text === b.text && a.think === b.think &&
+    sameDetail(a.attachments, b.attachments) && sameDetail(a.toolResults, b.toolResults)
+  )
 }
 
-/**
- * 会话刷新时复用未变化的轮次对象：TurnItem / TurnBody 都是 memo，
- * 对象身份不变就不会重新渲染（长会话里工具轮每次刷新都整列表重绘会卡）。
- */
+/** 绝大多数快照只是尾部增长。顺序没变就按位置复用，遇到插入/重排才建索引。 */
 function mergeTurns(prev: ChatTurn[], next: ChatTurn[]): ChatTurn[] {
-  if (prev.length === 0) return next
-  const byId = new Map(prev.map((t) => [t.id, t]))
-  let changed = next.length !== prev.length
-  const merged = next.map((turn) => {
-    const old = byId.get(turn.id)
-    if (old && turnSig(old) === turnSig(turn)) return old
-    changed = true
-    return turn
-  })
-  return changed ? merged : prev
+  if (prev === next || (!prev.length && !next.length)) return prev
+  if (!prev.length) return next
+  let byId: Map<string, ChatTurn> | undefined
+  let merged: ChatTurn[] | undefined
+  for (let i = 0; i < next.length; i++) {
+    const turn = next[i]!
+    const previous = prev[i]
+    if (previous && previous.id !== turn.id && !byId) {
+      byId = new Map(prev.map((t) => [t.id, t]))
+    }
+    const old = byId ? byId.get(turn.id) : previous
+    const row = old && sameTurn(old, turn) ? old : turn
+    if (!merged && row !== previous) merged = prev.slice(0, i)
+    merged?.push(row)
+  }
+  return merged ?? (prev.length === next.length ? prev : prev.slice(0, next.length))
 }
 
-/**
- * session-updated 合并：工具轮会在极短时间内连发多次，每次都整份读取会话
- * （长任务会话可达 1MB+）会明显卡顿。合并成最多 150ms 一次，只取最新状态。
- */
+function mergeSession(prev: Session, next: Session, atRead: Session | null = prev): Session {
+  // 同会话重开/进入纯净模式的慢读取不能回滚期间已接管的新轮次。
+  if (atRead?.id === prev.id && atRead.turns !== prev.turns) return prev
+  const turns = mergeTurns(prev.turns, next.turns)
+  const merged = { ...next, turns }
+  if (atRead?.id === prev.id && atRead.title !== prev.title) merged.title = prev.title
+  // turns 相同时 sameDetail 只比较元数据，不再遍历历史。
+  return turns === prev.turns && sameDetail(prev, merged) ? prev : merged
+}
+
+/** 工具轮会连发多次 session-updated，150ms 内只读一次最新快照。 */
 let sessionSyncTimer: ReturnType<typeof setTimeout> | null = null
 let sessionSyncSid = ''
-let sessionSyncStream = ''
 let sessionSyncRevision = 0
-/** 记录收尾时的流版本：慢请求返回时不能清掉下一轮刚到的片段。 */
-let streamRevision = 0
-const roundDoneSessions = new Map<string, number>()
+
+/** 只交接活动会话的旧流。下一轮正文、思考可能分别先到，且内容可能与上一轮相同。 */
+let handoff: { sessionId: string; clearText: boolean; clearThink: boolean } | null = null
+let fallbackTimer: ReturnType<typeof setTimeout> | null = null
+const idleReply = { pendingReplySessionId: '', pendingSince: 0 }
+const idleStream = { ...idleReply, streamingText: '', streamingTps: 0, thinkingText: '' }
 
 /**
  * 流式文本/思考的渲染合并：主进程 120–80ms 一条，纯模式每来一条就重排整段对话，
@@ -334,62 +349,133 @@ function dropPendingChunks(): void {
   }
 }
 
+function resetStream(): void {
+  dropPendingChunks()
+  handoff = null
+  if (fallbackTimer !== null) clearTimeout(fallbackTimer)
+  fallbackTimer = null
+}
+
+async function stopGeneration(
+  sid: string,
+  level: Parameters<LidowState['stop']>[0],
+  state: LidowState,
+  set: (patch: Partial<LidowState>) => void
+): Promise<void> {
+  sendRevision++
+  resetStream()
+  if (state.streamingText || state.streamingTps || state.thinkingText || state.pendingReplySessionId || state.pendingSince) {
+    set(idleStream)
+  }
+  try {
+    await api.stop(sid, level)
+  } catch (e) {
+    state.notice(`停止失败：${e instanceof Error ? e.message : String(e)}`, 'warn')
+  }
+}
+
+/** 只在真正离开当前会话时作废合并窗口和在途快照。重复点同一标签不会中断交接。 */
+function leaveSession() {
+  resetStream()
+  sendRevision++
+  sessionSyncRevision++
+  if (sessionSyncTimer !== null) clearTimeout(sessionSyncTimer)
+  sessionSyncTimer = null
+  return {
+    ...idleStream,
+    activeSession: null,
+    plan: null,
+    confirmRequest: null,
+    reviewFiles: [],
+    reviewActivePath: ''
+  }
+}
+
+/** 只清掉已结束的通道；新轮即使还在合并窗口里，也不能被旧快照丢弃。 */
+function finishHandoff(s: LidowState, patch: Partial<LidowState>): void {
+  if (!handoff || handoff.sessionId !== s.activeSession?.id) return
+  if (handoff.clearText && (s.streamingText || s.streamingTps)) {
+    patch.streamingText = ''
+    patch.streamingTps = 0
+  }
+  if (handoff.clearThink && s.thinkingText) patch.thinkingText = ''
+  if (s.pendingReplySessionId === handoff.sessionId) Object.assign(patch, idleReply)
+  handoff = null
+}
+
 function scheduleSessionSync(
   sessionId: string,
-  streamAtEvent: string,
   get: () => LidowState,
   set: (partial: Partial<LidowState>) => void
 ): void {
   sessionSyncSid = sessionId
-  sessionSyncStream = streamAtEvent
   sessionSyncRevision++
   if (sessionSyncTimer) return
   sessionSyncTimer = setTimeout(() => {
     sessionSyncTimer = null
     const sid = sessionSyncSid
-    const streamAt = sessionSyncStream
+    const atRead = get().activeSession
+    if (atRead?.id !== sid) return
     const revision = sessionSyncRevision
-    const selection = sessionSeq
     void api
       .getSession(sid)
+      .catch(() => null)
       .then((sess) => {
-        if (revision !== sessionSyncRevision || selection !== sessionSeq) return
-        if (!sess || sess.id !== get().activeSession?.id) return
         const st = get()
-        const streamSettled = st.streamingText === streamAt
-        // 只有明确落盘且期间没有新流事件才能交接，不能误清尚在等待刷新
-        // 的下一轮正文/思考，也不能让晚到的旧快照覆盖最新会话。
-        const committed = roundDoneSessions.get(sid) === streamRevision
-        if (committed && streamSettled) {
-          roundDoneSessions.delete(sid)
-          dropPendingChunks()
+        if (revision !== sessionSyncRevision || st.activeSession?.id !== sid) return
+        const patch: Partial<LidowState> = {}
+        if (sess?.id === sid && sess.projectId === st.activeSession.projectId) {
+          const merged = mergeSession(st.activeSession, sess, atRead)
+          if (merged !== st.activeSession) patch.activeSession = merged
         }
-        set({
-          // 复用没变化的轮次对象，避免每次刷新把整个消息列表重渲染
-          activeSession: { ...sess, turns: mergeTurns(st.activeSession?.turns ?? [], sess.turns) },
-          ...(committed && streamSettled
-            ? { streamingText: '', streamingTps: 0, thinkingText: '' }
-            : {}),
-          ...(committed ? { pendingReplySessionId: '' } : {})
-        })
-      })
-      .catch(() => {
-        // 会话文件读不到：兜底清掉流式态，避免一直停在「生成中」
-        if (
-          revision === sessionSyncRevision && selection === sessionSeq &&
-          get().activeSession?.id === sid && get().streamingText === streamAt &&
-          roundDoneSessions.get(sid) === streamRevision
-        ) {
-          set({
-            streamingText: '',
-            streamingTps: 0,
-            thinkingText: '',
-            pendingReplySessionId: ''
-          })
-        }
+        // 读不到快照也要退出本轮等待；普通更新不能清流，失败兜底由自己的定时器负责。
+        if (fallbackTimer === null) finishHandoff(st, patch)
+        if (Object.keys(patch).length) set(patch)
       })
     void get().refreshSessions().catch(() => undefined)
   }, 150)
+}
+
+/** 广播和手动打开共用一次项目快照；项目切换后才读列表，避免仍按旧项目发起刷新。 */
+async function syncProject(
+  revision: number,
+  get: () => LidowState,
+  set: (patch: Partial<LidowState>) => void
+): Promise<void> {
+  const { projects, activeProjectId } = await api.getAppState()
+  if (revision !== projectRevision) return
+  const current = get()
+  const changed = current.activeProjectId !== activeProjectId ||
+    useProject(current)?.root !== projects.find(p => p.id === activeProjectId)?.root
+  if (changed) {
+    sessionSeq++
+    set({
+      ...leaveSession(), projects, activeProjectId, sessions: [],
+      tabs: current.tabs.map(t => t.sessionId ? { ...t, sessionId: '' } : t)
+    })
+  } else if (!sameDetail(current.projects, projects)) {
+    set({ projects })
+  }
+  await Promise.all([current.refreshProviders(), current.refreshSessions()])
+}
+
+/** 网页激活已经读过项目和会话，不再通过 refreshAll 重读。 */
+async function refreshResources(revision: number, set: (patch: Partial<LidowState>) => void): Promise<void> {
+  const update = (patch: Partial<LidowState>): void => {
+    if (revision === projectRevision) set(patch)
+  }
+  await Promise.all([
+    (async () => update({
+      skills: await api.listSkills(), agents: await api.listAgents(), rules: await api.listRules()
+    }))(),
+    (async () => update({ memoryList: await api.listMemory() }))(),
+    (async () => update({ mcpServers: await api.listMcpServers(), mcpTools: await api.listMcpTools() }))(),
+    (async () => update({ installedPlugins: await api.listInstalledPlugins() }))(),
+    (async () => update({ kbs: await api.listKnowledgeBases() }))(),
+    (async () => update({ audits: await api.listAudit(undefined, 100) }))(),
+    (async () => update({ quickCmds: await api.listQuickCommands() }))(),
+    (async () => update({ todos: await api.listTodos().catch(() => []) }))()
+  ])
 }
 
 export const useStore = create<LidowState>((set, get) => ({
@@ -628,17 +714,7 @@ export const useStore = create<LidowState>((set, get) => ({
     try {
       const res = await api.deleteSession(req.id, true)
       set((st) => ({
-        ...(st.activeSession?.id === req.id
-          ? {
-              activeSession: null,
-              plan: null,
-              streamingText: '',
-              streamingTps: 0,
-              thinkingText: '',
-              pendingReplySessionId: '',
-              confirmRequest: null
-            }
-          : {}),
+        ...(st.activeSession?.id === req.id ? leaveSession() : {}),
         tabs: st.tabs.map((t) => (t.sessionId === req.id ? { ...t, sessionId: '' } : t))
       }))
       await get().refreshSessions()
@@ -706,7 +782,13 @@ export const useStore = create<LidowState>((set, get) => ({
         if (seq !== sessionSeq) return
         const cur = get().tabs.find((t) => t.id === get().activeTabId)
         if (cur?.sessionId && cur.sessionId !== sessionId) return // 期间又切了标签
-        set({ activeSession: sess })
+        const active = get().activeSession
+        if (active?.id === sessionId) {
+          const merged = mergeSession(active, sess, s.activeSession)
+          if (merged !== active) set({ activeSession: merged })
+        } else {
+          set({ ...leaveSession(), activeSession: sess })
+        }
         // 进入纯净模式时网页可能还停在新建对话/别的对话：落到本会话的网页 URL，
         // 保证纯净窗口与网页窗口显示同一条对话（用户明确要求二者绑定）。
         if (sess.providerUrl) void api.landSession(sessionId).catch(() => undefined)
@@ -741,31 +823,13 @@ export const useStore = create<LidowState>((set, get) => ({
   },
 
   async openProject(root) {
-    const before = get().activeProjectId
+    const revision = ++projectRevision
+    projectBroadcast = null
     try {
       await api.openProject(root)
-      const state = await api.getAppState()
-      const changed = before !== state.activeProjectId
-      sessionSeq++
-      set((s) => ({
-        projects: state.projects,
-        activeProjectId: state.activeProjectId,
-        activeSession: null,
-        sessions: [],
-        plan: null,
-        streamingText: '',
-        streamingTps: 0,
-        thinkingText: '',
-        pendingReplySessionId: '',
-        confirmRequest: null,
-        reviewFiles: [],
-        reviewActivePath: '',
-        // 切项目后标签上还挂着旧项目的会话（主进程已统一解绑）：清掉 sessionId，
-        // 让 WebviewTab 重新下发新项目的配置，避免初始化/发送复用旧会话。
-        tabs: changed ? s.tabs.map((t) => ({ ...t, sessionId: '' })) : s.tabs
-      }))
-      await get().refreshProviders()
-      await get().refreshSessions()
+      // 主进程会在 openProject 返回前广播 projects-changed，不要重复刷新或清掉新选择。
+      if (revision !== projectRevision) await projectBroadcast
+      else await syncProject(revision, get, set)
     } catch (e) {
       get().notice(`打开项目失败：${e instanceof Error ? e.message : String(e)}`, 'error')
     }
@@ -786,13 +850,23 @@ export const useStore = create<LidowState>((set, get) => ({
     const project = useProject(get())
     const revision = ++sessionsRevision
     if (!project) {
-      set({ sessions: [] })
+      if (get().sessions.length) set({ sessions: [] })
       return
     }
-    const sessions = await api.listSessions(project.id)
+    const before = get().sessions
+    let sessions = await api.listSessions(project.id)
     const current = useProject(get())
     if (revision !== sessionsRevision || current?.id !== project.id || current?.root !== project.root) return
-    set({ sessions })
+    const latest = get().sessions
+    // session-title 只更新元数据。列表读取期间收到新标题时，仍接收增删和排序。
+    if (before !== latest) {
+      const titles = new Map<string, string>()
+      latest.forEach((m, i) => {
+        if (m.id === before[i]?.id && m.title !== before[i]?.title) titles.set(m.id, m.title)
+      })
+      sessions = sessions.map(m => titles.has(m.id) ? { ...m, title: titles.get(m.id)! } : m)
+    }
+    if (!sameDetail(latest, sessions)) set({ sessions })
   },
 
   async createSession(providerId, accountId) {
@@ -836,52 +910,40 @@ export const useStore = create<LidowState>((set, get) => ({
     // 关键：新建后必须把新会话设为 activeSession，
     // 否则纯净模式发送时 activeSession 为 null（历史上导致每次点击都新建一个空会话）。
     set({
+      ...leaveSession(),
       activeSession: s,
       view: 'home',
-      pureView: 'home',
-      reviewFiles: [],
-      reviewActivePath: '',
-      streamingText: '',
-      streamingTps: 0,
-      thinkingText: '',
-      pendingReplySessionId: '',
-      confirmRequest: null
+      pureView: 'home'
     })
+    const stillSelected = (): boolean => seq === sessionSeq && get().activeSession?.id === s.id
     await get().refreshSessions()
+    if (!stillSelected()) return null
     if (WEB_MODE) {
       const ok = await api.hostAttachSession(s.id)
-      if (!ok) get().notice('服务端网页宿主未就绪，AI 页面可能还未打开', 'warn')
-      return s
+      if (!ok && stillSelected()) get().notice('服务端网页宿主未就绪，AI 页面可能还未打开', 'warn')
+    } else {
+      await get().openProviderTab(providerId, s.id, account)
     }
-    await get().openProviderTab(providerId, s.id, account)
-    return s
+    return stillSelected() ? s : null
   },
 
   async openSession(id) {
     const seq = ++sessionSeq
+    const atRead = get().activeSession
     const [s, plan] = await Promise.all([
       api.getSession(id),
       api.getActivePlan(id).catch(() => null)
     ])
     if (seq !== sessionSeq) return // 期间用户又切了会话/标签/项目
-    const same = get().activeSession?.id === id
+    const active = get().activeSession
+    const same = s && active && active.id === s.id
     set({
-      activeSession: s,
+      ...(same ? {} : leaveSession()),
+      activeSession: same ? mergeSession(active, s, atRead) : s,
       view: 'home',
       pureView: 'home',
       rightOpen: true,
-      plan,
-      ...(same
-        ? {}
-        : {
-            streamingText: '',
-            streamingTps: 0,
-            thinkingText: '',
-            pendingReplySessionId: '',
-            confirmRequest: null,
-            reviewFiles: [],
-            reviewActivePath: ''
-          })
+      plan: s ? plan : null
     })
     // 打开会话后立刻把承载网页绑定到该会话：
     // 否则纯净模式直接发送会报「网页未连接」（loop 找不到 channel）。
@@ -990,54 +1052,25 @@ export const useStore = create<LidowState>((set, get) => ({
       return
     }
     sessionSeq++
-    set({
-      activeTabId: null,
-      activeSession: null,
-      plan: null,
-      streamingText: '',
-      streamingTps: 0,
-      thinkingText: '',
-      pendingReplySessionId: '',
-      confirmRequest: null
-    })
+    set({ ...leaveSession(), activeTabId: null })
   },
 
   setActiveTab(id) {
     const seq = ++sessionSeq
-    set({ activeTabId: id })
-    // 切换网页标签 = 切换当前会话：不同步的话发送会把旧会话的提示词
-    // 写进新标签的平台页面（跨平台串台），顶栏导出等操作也指向旧会话。
-    const tab = get().tabs.find((t) => t.id === id)
-    const sid = tab?.sessionId
-    if (!sid) {
-      // 空标签（还没绑定会话）不能继续沿用旧 activeSession，否则新建任务会走错平台
-      set({
-        activeSession: null,
-        plan: null,
-        streamingText: '',
-        streamingTps: 0,
-        thinkingText: '',
-        pendingReplySessionId: '',
-        confirmRequest: null
-      })
+    const current = get()
+    const sid = current.tabs.find((t) => t.id === id)?.sessionId
+    if (sid && sid === current.activeSession?.id) {
+      if (current.activeTabId !== id) set({ activeTabId: id })
       return
     }
-    if (sid === get().activeSession?.id) return
-    // 先清掉旧会话的流式/确认/审阅状态，避免异步加载期间把旧内容画到新标签下
-    set({
-      activeSession: null,
-      plan: null,
-      streamingText: '',
-      streamingTps: 0,
-      thinkingText: '',
-      pendingReplySessionId: '',
-      confirmRequest: null,
-      reviewFiles: [],
-      reviewActivePath: ''
-    })
+    // 空标签也不能沿用旧会话；切换标签与清理旧状态一次完成。
+    set({ ...leaveSession(), activeTabId: id })
+    if (!sid) return
     void Promise.all([api.getSession(sid), api.getActivePlan(sid).catch(() => null)])
       .then(([sess, plan]) => {
-        if (seq !== sessionSeq || get().activeTabId !== id) return // 期间又切走了
+        const st = get()
+        if (seq !== sessionSeq || st.activeTabId !== id ||
+          !st.tabs.some(t => t.id === id && t.sessionId === sid)) return
         set({ activeSession: sess, plan: sess ? plan : null })
       })
       .catch(() => undefined)
@@ -1090,29 +1123,37 @@ export const useStore = create<LidowState>((set, get) => ({
     if (!get().projects.length) {
       throw new Error('请先初始化项目（选择工作目录），AI 才有可以操作的文件系统')
     }
-    // 新一轮任务开始：清掉上一轮可能迟到的思考/流式残留，避免旧内容显示在新任务下
-    dropPendingChunks()
-    set({ thinkingText: '', streamingText: '', streamingTps: 0 })
     let { activeSession } = get()
-    // 没有活动会话：自动新建（纯净模式直接发送的兜底）
+    // 只向本次创建的会话发送，不能在 await 后改用用户刚选中的另一条会话。
     if (!activeSession) {
       const pid = get().providers[0]?.id
       if (!pid) throw new Error('请先选择一个 AI 平台')
-      await get().createSession(pid)
-      activeSession = get().activeSession
+      activeSession = await get().createSession(pid)
       if (!activeSession) throw new Error('创建会话失败，请稍后重试')
     }
-    if (WEB_MODE) {
-      // 服务端宿主已在 createSession/openSession 时绑定好网页，直接交给主进程循环
-      set({ pendingReplySessionId: activeSession.id, pendingSince: Date.now() })
+    const { id, providerUrl } = activeSession
+    const revision = ++sendRevision
+    const checkCurrent = (): void => {
+      if (revision !== sendRevision || get().activeSession?.id !== id) {
+        throw new Error('发送已停止或会话已切换')
+      }
+    }
+    const send = async (): Promise<void> => {
+      checkCurrent()
+      // 原有落盘请求仍可更新历史，但不能再清除新任务的首包等待。
+      resetStream()
+      set({ ...idleStream, pendingReplySessionId: id, pendingSince: Date.now() })
       try {
-        await api.sendPrompt(activeSession.id, text, attachments)
+        // 桌面端先落回本会话；服务端宿主在 createSession/openSession 时已绑定。
+        if (!WEB_MODE && providerUrl) await api.landSession(id).catch(() => undefined)
+        checkCurrent()
+        await api.sendPrompt(id, text, attachments)
       } catch (e) {
-        set({ pendingReplySessionId: '' })
+        if (revision === sendRevision && get().pendingReplySessionId === id) set(idleReply)
         throw e
       }
-      return
     }
+    if (WEB_MODE) return send()
     let { activeTabId, tabs } = get()
     let tab = tabs.find((t) => t.id === activeTabId)
     // 活动标签必须属于当前会话的平台（多账号时还要属于同一个账号）；
@@ -1138,39 +1179,26 @@ export const useStore = create<LidowState>((set, get) => ({
     // 注意不能用 document.querySelector('webview')：多标签时会拿到别的平台页面。
     let wcId = webviewWcId(tabId)
     if (wcId <= 0) wcId = await waitWebviewWcId(tabId, 66)
+    checkCurrent()
     if (wcId > 0) {
       set((s) => ({
-        tabs: s.tabs.map((t) => (t.id === tabId ? { ...t, wcId, sessionId: activeSession.id } : t))
+        tabs: s.tabs.map((t) => (t.id === tabId ? { ...t, wcId, sessionId: id } : t))
       }))
-      await api.bindSession(activeSession.id, wcId)
+      await api.bindSession(id, wcId)
     } else {
       throw new Error('网页尚未就绪，未能绑定会话（请稍后重试发送）')
     }
-    // 首包到达前显示「正在思考」；turn-chunk/think-chunk/tool-start 会清掉
-    set({ pendingReplySessionId: activeSession.id, pendingSince: Date.now() })
-    // 网页可能被用户切到了别的对话/新对话：发送前先落回本会话的网页 URL，
-    // 否则这条消息会进错上下文，网页窗口和纯净窗口的历史也会分叉。
-    if (activeSession.providerUrl) {
-      await api.landSession(activeSession.id).catch(() => undefined)
-    }
-    try {
-      await api.sendPrompt(activeSession.id, text, attachments)
-    } catch (e) {
-      set({ pendingReplySessionId: '' })
-      throw e
-    }
+    return send()
   },
 
   async stop(level) {
-    // 立即清掉本地的“生成中/思考中”，不要等主进程/网页确认：
-    // 平台停止按钮不响应时，用户点停止必须马上看到按钮恢复成发送。
-    set({ pendingReplySessionId: '', streamingText: '', streamingTps: 0, thinkingText: '' })
-    // 只停当前会话：之前没有 sessionId，会连带停掉另一个标签的任务
-    try {
-      await api.stop(get().activeSession?.id ?? '', level)
-    } catch (e) {
-      get().notice(`停止失败：${e instanceof Error ? e.message : String(e)}`, 'warn')
-    }
+    // 空 id 在主进程表示全局停止。当前会话刚被关闭时，不能误停其他标签。
+    const sid = get().activeSession?.id
+    if (sid) await stopGeneration(sid, level, get(), set)
+  },
+
+  stopAll() {
+    return stopGeneration('', 'all', get(), set)
   },
 
   async answerConfirm(ok) {
@@ -1262,30 +1290,8 @@ export const useStore = create<LidowState>((set, get) => ({
   },
 
   async refreshAll() {
-    const s = get()
-    await Promise.all([
-      // 项目列表一并刷新：网页内引导初始化后（projects-changed）下拉才有新项目
-      (async () => {
-        const st = await api.getAppState()
-        set({ projects: st.projects, activeProjectId: st.activeProjectId })
-      })(),
-      s.refreshSessions(),
-      (async () =>
-        set({
-          skills: await api.listSkills(),
-          agents: await api.listAgents(),
-          rules: await api.listRules()
-        }))(),
-      (async () => set({ memoryList: await api.listMemory() }))(),
-      (async () => {
-        set({ mcpServers: await api.listMcpServers(), mcpTools: await api.listMcpTools() })
-      })(),
-      (async () => set({ installedPlugins: await api.listInstalledPlugins() }))(),
-      (async () => set({ kbs: await api.listKnowledgeBases() }))(),
-      (async () => set({ audits: await api.listAudit(undefined, 100) }))(),
-      (async () => set({ quickCmds: await api.listQuickCommands() }))(),
-      (async () => set({ todos: await api.listTodos().catch(() => []) }))()
-    ])
+    const revision = ++projectRevision
+    await Promise.all([syncProject(revision, get, set), refreshResources(revision, set)])
   },
 
   handleEvent(e) {
@@ -1294,15 +1300,19 @@ export const useStore = create<LidowState>((set, get) => ({
       case 'update-state':
         set({ updateState: e.state })
         break
-      case 'session-title':
-        set((st) => ({
-          sessions: st.sessions.map((m) => (m.id === e.sessionId ? { ...m, title: e.title } : m)),
-          activeSession:
-            st.activeSession?.id === e.sessionId
-              ? { ...st.activeSession, title: e.title }
-              : st.activeSession
-        }))
+      case 'session-title': {
+        const row = s.sessions.find(m => m.id === e.sessionId)
+        const active = s.activeSession
+        const changeList = row && row.title !== e.title
+        const changeActive = active?.id === e.sessionId && active.title !== e.title
+        if (changeList || changeActive) {
+          set({
+            sessions: changeList ? s.sessions.map(m => m === row ? { ...m, title: e.title } : m) : s.sessions,
+            activeSession: changeActive ? { ...active, title: e.title } : active
+          })
+        }
         break
+      }
       case 'session-deleted': {
         // 网页侧删除对话 → 主进程删除本地会话后广播：纯净模式/会话列表同步移除
         set((st) => ({
@@ -1311,19 +1321,7 @@ export const useStore = create<LidowState>((set, get) => ({
           sendWaiting: st.sendWaiting.filter((id) => id !== e.sessionId),
           sessionDelete: st.sessionDelete?.id === e.sessionId ? null : st.sessionDelete,
           tabs: st.tabs.map((t) => (t.sessionId === e.sessionId ? { ...t, sessionId: '' } : t)),
-          ...(st.activeSession?.id === e.sessionId
-            ? {
-                activeSession: null,
-                plan: null,
-                streamingText: '',
-                streamingTps: 0,
-                thinkingText: '',
-                pendingReplySessionId: '',
-                confirmRequest: null,
-                reviewFiles: [],
-                reviewActivePath: ''
-              }
-            : {})
+          ...(st.activeSession?.id === e.sessionId ? leaveSession() : {})
         }))
         void get().refreshSessions().catch(() => undefined)
         break
@@ -1348,12 +1346,19 @@ export const useStore = create<LidowState>((set, get) => ({
         } else {
           set({ pureSuggestion: true })
         }
+        if (!target || target.id !== st0.activeTabId) break
+        const seq = sessionSeq
         void api
           .getSession(sid)
           .then((sess) => {
-            if (!sess || get().pureMode) return
-            // 只在该会话对应的标签仍是当前标签时接管，避免覆盖用户刚切到的会话
-            if (target && get().activeTabId === target.id) set({ activeSession: sess })
+            const current = get()
+            if (!sess || current.pureMode || seq !== sessionSeq || current.activeTabId !== target.id) return
+            if (!current.tabs.some(t => t.id === target.id && t.sessionId === sid)) return
+            if (current.activeSession?.id !== sid) set({ ...leaveSession(), activeSession: sess })
+            else {
+              const merged = mergeSession(current.activeSession, sess, st0.activeSession)
+              if (merged !== current.activeSession) set({ activeSession: merged })
+            }
           })
           .catch(() => undefined)
         break
@@ -1388,33 +1393,26 @@ export const useStore = create<LidowState>((set, get) => ({
         // 不能先清空流式文本再去拉会话：两次 set 之间内容会先少一块，
         // 长回复收尾时表现为「整段消失一帧再重新出现」。拉到落盘后的会话后
         // 一次性替换，流式块与最终轮次在同一帧交接（对齐 cuckoo 的收尾顺序）。
-        scheduleSessionSync(e.sessionId, get().streamingText, get, set)
+        scheduleSessionSync(e.sessionId, get, set)
         break
       }
       case 'web-session-activated': {
         // 用户在网页侧栏点了另一个项目的对话：主进程已完成项目切换与 webview 重绑
         const seq = ++sessionSeq
+        const revision = ++projectRevision
         void (async () => {
-          const sess = await api.getSession(e.sessionId).catch(() => null)
-          if (!sess) return
           const app = await api.getAppState()
-          const sessions = await api.listSessions(e.projectId)
-          if (seq !== sessionSeq) return // 期间用户又切了会话
+          if (seq !== sessionSeq || revision !== projectRevision || app.activeProjectId !== e.projectId) return
+          const sess = await api.getSession(e.sessionId)
+          if (seq !== sessionSeq || revision !== projectRevision || sess?.projectId !== e.projectId) return
           set((st) => ({
+            ...leaveSession(),
             projects: app.projects,
             activeProjectId: app.activeProjectId,
             activeSession: sess,
-            sessions,
+            sessions: st.activeProjectId === e.projectId ? st.sessions : [],
             view: 'home',
             pureView: 'home',
-            plan: null,
-            streamingText: '',
-            streamingTps: 0,
-            thinkingText: '',
-            pendingReplySessionId: '',
-            confirmRequest: null,
-            reviewFiles: [],
-            reviewActivePath: '',
             tabs: st.tabs.map((t) =>
               t.id === st.activeTabId
                 ? {
@@ -1426,102 +1424,113 @@ export const useStore = create<LidowState>((set, get) => ({
                 : t
             )
           }))
-          await get().refreshProviders()
-          await get().refreshAll()
-        })()
+          await Promise.all([s.refreshProviders(), s.refreshSessions(), refreshResources(revision, set)])
+        })().catch(() => undefined)
         break
       }
       case 'session-switched': {
         // 自动续接：主进程已把网页绑定到新会话，视图和标签状态都要跟上，
         // 否则后续消息会重新绑回旧会话、续接后的回复也看不到。
-        set((st) => ({
-          pendingReplySessionId:
-            st.pendingReplySessionId === e.fromSessionId ? e.sessionId : st.pendingReplySessionId,
-          tabs: st.tabs.map((t) =>
-            t.sessionId === e.fromSessionId ? { ...t, sessionId: e.sessionId } : t
-          )
-        }))
+        const seq = sessionSeq
+        if (s.tabs.some(t => t.sessionId === e.fromSessionId)) {
+          set({ tabs: s.tabs.map(t => t.sessionId === e.fromSessionId ? { ...t, sessionId: e.sessionId } : t) })
+        }
+        void s.refreshSessions().catch(() => undefined)
+        if (s.activeSession?.id !== e.fromSessionId) break
         void api
           .getSession(e.sessionId)
           .then((sess) => {
-            if (sess && get().activeSession?.id === e.fromSessionId)
-              set({ activeSession: sess, plan: null })
+            const current = get()
+            if (!sess || seq !== sessionSeq || current.activeSession?.id !== e.fromSessionId) return
+            const waiting = current.pendingReplySessionId === e.fromSessionId
+            set({
+              ...leaveSession(),
+              activeSession: sess,
+              ...(waiting ? { pendingReplySessionId: sess.id, pendingSince: current.pendingSince } : {})
+            })
           })
           .catch(() => undefined)
-        void get().refreshSessions().catch(() => undefined)
         break
       }
       case 'think-chunk':
         // 子代理/后台会话的思考流不进当前视图（session 过滤，防串台）
-        if (e.sessionId !== s.activeSession?.id) break
-        set({ pendingReplySessionId: '' })
-        streamRevision++
-        roundDoneSessions.delete(e.sessionId)
+        if (e.sessionId !== s.activeSession?.id || !e.think) break
+        if (handoff?.sessionId === e.sessionId) handoff.clearThink = false
+        if (s.pendingReplySessionId === e.sessionId) set(idleReply)
         pendingThink = { sessionId: e.sessionId, think: e.think }
         if (!thinkFlushTimer) {
           thinkFlushTimer = setTimeout(() => {
             thinkFlushTimer = null
             const next = pendingThink
             pendingThink = null
-            if (next && next.sessionId === get().activeSession?.id) {
+            const current = get()
+            if (next && next.sessionId === current.activeSession?.id && next.think !== current.thinkingText) {
               set({ thinkingText: next.think })
             }
           }, 300)
         }
         break
       case 'turn-chunk':
-        if (e.sessionId !== s.activeSession?.id) break
-        set({ pendingReplySessionId: '' })
-        streamRevision++
-        roundDoneSessions.delete(e.sessionId)
+        // 空心跳不是首包，也不代表下一轮开始。
+        if (e.sessionId !== s.activeSession?.id || !e.text) break
+        if (handoff?.sessionId === e.sessionId) handoff.clearText = false
+        if (s.pendingReplySessionId === e.sessionId) set(idleReply)
         pendingStream = { sessionId: e.sessionId, text: e.text, tps: e.tps ?? 0 }
         if (!streamFlushTimer) {
           streamFlushTimer = setTimeout(() => {
             streamFlushTimer = null
             const next = pendingStream
             pendingStream = null
-            if (!next || next.sessionId !== get().activeSession?.id) return
-            set((st) => ({
-              // 空快照（思考阶段/页面瞬时重建）不能把已有正文清空，否则整块闪一下
-              streamingText: next.text || st.streamingText,
-              streamingTps: next.tps ?? st.streamingTps
-            }))
+            const current = get()
+            if (!next || next.sessionId !== current.activeSession?.id) return
+            if (next.text !== current.streamingText || next.tps !== current.streamingTps) {
+              set({ streamingText: next.text, streamingTps: next.tps })
+            }
           }, 150)
         }
         break
-      case 'loop-state':
-        set((st) => {
-          const ids = new Set(st.runningSessionIds)
-          if (e.running) ids.add(e.sessionId)
-          else ids.delete(e.sessionId)
-          const taskStatus = { ...st.taskStatus }
-          if (!e.running) {
-            delete taskStatus[e.sessionId]
+      case 'loop-state': {
+        const { sessionId, running } = e
+        const patch: Partial<LidowState> = {}
+        if (s.runningSessionIds.includes(sessionId) !== running) {
+          patch.runningSessionIds = running
+            ? [...s.runningSessionIds, sessionId]
+            : s.runningSessionIds.filter(id => id !== sessionId)
+        }
+        if (!running && s.taskStatus[sessionId]) {
+          patch.taskStatus = { ...s.taskStatus }
+          delete patch.taskStatus[sessionId]
+        }
+        if (!running && s.sendWaiting.includes(sessionId)) {
+          patch.sendWaiting = s.sendWaiting.filter(id => id !== sessionId)
+        }
+        if (sessionId === s.activeSession?.id) {
+          if (running && fallbackTimer !== null) {
+            clearTimeout(fallbackTimer)
+            fallbackTimer = null
+            finishHandoff(s, patch)
+          } else if (!running && !handoff) {
+            // 停止/失败可能没有 round-done；有明确收尾则始终等快照原子交接。
+            dropPendingChunks()
+            if (s.streamingText || s.streamingTps || s.thinkingText || s.pendingReplySessionId === sessionId) {
+              handoff = { sessionId, clearText: true, clearThink: true }
+              fallbackTimer = setTimeout(() => {
+                fallbackTimer = null
+                const clear: Partial<LidowState> = {}
+                finishHandoff(get(), clear)
+                if (Object.keys(clear).length) set(clear)
+              }, 800)
+            }
           }
-          if (!e.running && e.sessionId === get().activeSession?.id) {
-            // 兜底：没收到 round-done 时别让流式块一直挂着。
-            // 延迟一会儿再清：等轮次落盘的同步先到，避免先清空再出正文的闪屏。
-            const at = get().streamingText
-            window.setTimeout(() => {
-              const cur = get()
-              if (cur.activeSession?.id !== e.sessionId) return
-              if (cur.streamingText !== at || cur.runningSessionIds.includes(e.sessionId)) return
-              set({ streamingText: '', streamingTps: 0, thinkingText: '', pendingReplySessionId: '' })
-            }, 800)
-          }
-          return {
-            runningSessionIds: [...ids],
-            taskStatus,
-            // 循环结束后不可能还在等发送间隔
-            ...(e.running ? {} : { sendWaiting: st.sendWaiting.filter((id) => id !== e.sessionId) })
-          }
-        })
+        }
+        if (Object.keys(patch).length) set(patch)
         break
+      }
       case 'round-done': {
-        if (e.sessionId === get().activeSession?.id) {
-          dropPendingChunks()
-          roundDoneSessions.set(e.sessionId, streamRevision)
-          scheduleSessionSync(e.sessionId, get().streamingText, get, set)
+        if (e.sessionId === s.activeSession?.id) {
+          resetStream()
+          handoff = { sessionId: e.sessionId, clearText: true, clearThink: true }
+          scheduleSessionSync(e.sessionId, get, set)
         }
         break
       }
@@ -1550,9 +1559,9 @@ export const useStore = create<LidowState>((set, get) => ({
         })
         break
       case 'tool-start':
-        if (e.sessionId === s.pendingReplySessionId) set({ pendingReplySessionId: '' })
+        if (e.sessionId === s.pendingReplySessionId) set(idleReply)
         if (e.sessionId === get().activeSession?.id) {
-          scheduleSessionSync(e.sessionId, get().streamingText, get, set)
+          scheduleSessionSync(e.sessionId, get, set)
         }
         break
       case 'tool-confirm-required':
@@ -1604,29 +1613,11 @@ export const useStore = create<LidowState>((set, get) => ({
         break
       }
       case 'projects-changed': {
-        // 网页内初始化选了新目录：主进程已切换活动项目并解绑旧会话。
-        // 渲染层必须同时清掉旧项目的 activeSession / 标签会话，否则后续发送
-        // 会把旧项目的会话重新绑到网页上。
-        void (async () => {
-          const before = get().activeProjectId
-          const st = await api.getAppState()
-          const changed = before !== st.activeProjectId
-          // 切项目要作废在途的 getSession，否则旧项目会话会被写回 activeSession
-          if (changed) sessionSeq++
-          set((s) => ({
-            projects: st.projects,
-            activeProjectId: st.activeProjectId,
-            ...(changed
-              ? {
-                  activeSession: null,
-                  sessions: [],
-                  plan: null,
-                  tabs: s.tabs.map((t) => ({ ...t, sessionId: '' }))
-                }
-              : {})
-          }))
-          await s.refreshAll().catch(() => undefined)
-        })().catch(() => undefined)
+        // 项目和会话只刷新一次。手动打开只需等待项目就绪，不必等其余资源。
+        const revision = ++projectRevision
+        projectBroadcast = syncProject(revision, get, set)
+        void projectBroadcast.catch(() => undefined)
+        void refreshResources(revision, set).catch(() => undefined)
         break
       }
       default:

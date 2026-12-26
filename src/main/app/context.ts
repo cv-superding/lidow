@@ -11,7 +11,7 @@ import { ToolRegistry } from '@main/tools/registry'
 import { createEcosystemTools } from '@main/tools/ecosystem'
 import type { ToolContext, ToolDef } from '@main/tools/types'
 import { ProviderRegistry } from '@main/providers/registry'
-import { SessionStore } from '@main/session/store'
+import { SessionStore, type SessionIndexEntry } from '@main/session/store'
 import { ProjectChatIndex, type ProjectChatRef } from '@main/session/projectChats'
 import { OverlayManager } from '@main/bridge/overlayManager'
 import { AgentLoop, type LoopSessionStore } from '@main/bridge/loop'
@@ -1818,11 +1818,7 @@ export class AppContext {
     const affected = [...new Set(removed.map((r) => r.projectId))]
     for (const projectId of affected) {
       const store = this.sessionStoreOf(projectId)
-      const stillInitialized = store.list().some((m) => {
-        const s = store.get(m.id)
-        return Boolean(s && (s.turns.length > 0 || s.providerUrl || s.systemPromptSent))
-      })
-      if (!stillInitialized) this.resetProjectInitialization(projectId, webContentsId)
+      if (!store.hasConversation()) this.resetProjectInitialization(projectId, webContentsId)
     }
     this.syncChatWatchToWebview(webContentsId)
     const titles = [...new Set(removed.map((r) => r.title).filter(Boolean))]
@@ -1885,15 +1881,9 @@ export class AppContext {
     }
     if (this.initializedProjects.has(projectId)) return true
     try {
-      const store = this.sessionStoreOf(projectId)
-      for (const m of store.list()) {
-        const s = store.get(m.id)
-        // 有轮次、有网页对话地址、或已发过系统提示词，都说明这个项目已经初始化过。
-        // 只看轮次会把「用户直接在网页里聊」的会话误判成空项目，反复弹引导。
-        if (s && (s.turns.length > 0 || Boolean(s.providerUrl) || Boolean(s.systemPromptSent))) {
-          this.initializedProjects.add(projectId)
-          return true
-        }
+      if (this.sessionStoreOf(projectId).hasConversation()) {
+        this.initializedProjects.add(projectId)
+        return true
       }
     } catch {
       /* 项目目录不可读时按未初始化处理 */
@@ -2002,9 +1992,14 @@ export class AppContext {
       const sys =
         this.systemPromptFor(sessionId) +
         `\n\n## 初始化确认\n这是新会话的初始化消息。请只回复「初始化成功」，并确认当前工作目录是 ${project.root}。不要调用工具，不要输出测试或无关内容。\n初始化完成后，后续任务必须使用 Lidow 工具执行本地操作；需要读写文件、执行命令时，严格按上面的 lidow JSON 工具块协议输出，不要声称无法访问本地文件。`
+      // 发送前锁定当前项目存储：等待期间用户可能已切项目，旧写入不能落盘。
+      const initStore = this.sessionStoreOf(project.id)
       // 直接经 overlay 发送：此时用户正看着网页，消息要出现在 AI 对话框里
       await this.overlay.sendToPage(sessionId, sys)
-      const initStore = this.sessionStoreOf(this.sessionProjectOf(sessionId))
+      if (this.activeProject()?.id !== project.id || this.sessionStoreOf(project.id) !== initStore) {
+        Logger.info('project', `初始化提示词已取消：发送期间项目已切换 session=${sessionId}`)
+        return false
+      }
       initStore.appendTurn(sessionId, {
         id: `turn_${nanoid(8)}`,
         role: 'system',
@@ -2060,20 +2055,16 @@ export class AppContext {
     try {
       const project = this.activeProject()
       if (!project) return
-      // 找到该 webview 已绑定的会话；没有就用最近一个
-      const currentId = this.overlay.sessionOfWebContents?.(webContentsId) ?? this.lastSessionId
-      const store = this.sessionStoreOf(project.id)
-      const bound = currentId ? this.sessionOf(currentId) : null
+      // 优先沿用该 webview 已绑定的会话；没有绑定就按载体平台取最近历史，
+      // 不拿全局 lastSessionId 兜底——它可能属于另一个平台/项目。
+      const boundId = this.overlay.sessionOfWebContents?.(webContentsId) ?? ''
       const wcInfo = this.wcProviders.get(webContentsId)
+      const currentId = boundId || (wcInfo?.providerId ? '' : this.lastSessionId)
+      const store = this.sessionStoreOf(project.id)
+      const bound = boundId ? (store.meta(boundId) ?? null) : null
       const providerId = bound?.providerId ?? wcInfo?.providerId
       // 只延续当前 webview 所属平台的历史，避免在 Kimi 页面延续出 DeepSeek 会话
-      const sessions = store
-        .list()
-        .filter(
-          (m) =>
-            (store.get(m.id)?.turns.length ?? 0) > 0 && (!providerId || m.providerId === providerId)
-        )
-      const prior = sessions.find((m) => m.id === currentId) ?? sessions[0]
+      const prior = store.findWithTurns(currentId, providerId)
       if (!prior) {
         // 没有历史对话：退化为普通初始化
         await this.sendInitPrompt(webContentsId)
@@ -2082,6 +2073,11 @@ export class AppContext {
 
       // 压缩到摘要（compactNow 内部失败会回退本地摘要，不会抛）
       await this.loop.compactNow(prior.id, false)
+      // 压缩期间可能切走项目或重开目录：旧存储的结果不能写进新会话。
+      if (this.activeProject()?.id !== project.id || this.sessionStoreOf(project.id) !== store) {
+        Logger.info('project', `延续对话已取消：压缩期间项目已切换 prior=${prior.id}`)
+        return
+      }
       const turns = store.get(prior.id)?.turns ?? []
       const summary = [...turns]
         .reverse()
@@ -2136,8 +2132,10 @@ export class AppContext {
     const prevActive = this.projectStore.get().activeProjectId
     let p = this.projects.find((x) => x.root === root)
     if (!p) {
+      // 目录可能只是从列表移除：索引来源唯一时沿用原项目 id，本地会话归属才能恢复。
+      const priorId = SessionStore.previousProjectId(join(root, '.lidow'))
       p = {
-        id: `proj_${nanoid(8)}`,
+        id: priorId && !this.projects.some((x) => x.id === priorId) ? priorId : `proj_${nanoid(8)}`,
         name: basename(root),
         root,
         createdAt: Date.now(),
@@ -2158,6 +2156,15 @@ export class AppContext {
       this.stopAll('all')
       for (const sid of this.overlay.boundSessionIds()) this.overlay.unbindSession(sid)
       this.lastSessionId = ''
+    }
+    if (prevActive !== p.id) {
+      // 重开目录必须从磁盘重载：期间别的窗口可能增删过会话，
+      // 正在跑的旧清理/延续也不能再拿旧索引继续写。
+      for (const id of [prevActive, p.id]) {
+        if (!id) continue
+        this.sessionStores.delete(id)
+        this.initializedProjects.delete(id)
+      }
     }
     return p
   }
@@ -2275,7 +2282,15 @@ export class AppContext {
 
   closeProject(projectId: string): void {
     const cur = this.projectStore.get().activeProjectId
-    if (cur === projectId) this.projectStore.set({ activeProjectId: null })
+    if (cur !== projectId) return
+    this.projectStore.set({ activeProjectId: null })
+    // 关闭项目＝释放该项目的网页绑定、运行任务和存储缓存：
+    // 再次打开时从磁盘重载，旧清理/延续也不能续写已关闭项目的索引。
+    this.stopAll('all')
+    for (const sid of this.overlay.boundSessionIds()) this.overlay.unbindSession(sid)
+    this.lastSessionId = ''
+    this.sessionStores.delete(projectId)
+    this.initializedProjects.delete(projectId)
   }
 
   private projectDirOf(projectId: string): string {
@@ -2320,7 +2335,8 @@ export class AppContext {
       // 会话存项目内 .lidow/sessions/（随项目走、可版本化），不污染项目根目录
       const base = join(this.projectDirOf(projectId), '.lidow')
       Logger.info('session', `SessionStore 路径: ${base} (project=${projectId})`)
-      s = new SessionStore(base)
+      // 带上项目 id：复制来的目录可能混有别的项目历史，不能参与本项目清理/初始化/延续。
+      s = new SessionStore(base, projectId)
       this.sessionStores.set(projectId, s)
     }
     return s
@@ -2341,14 +2357,8 @@ export class AppContext {
   }
 
   private sessionProjectOf(sessionId: string): string {
-    for (const p of this.projects) {
-      if (!isProjectRootAvailable(p.root)) continue
-      try {
-        if (this.sessionStoreOf(p.id).get(sessionId)) return p.id
-      } catch {
-        /* 目录不可读：跳过该项目的会话 */
-      }
-    }
+    const owner = this.projectOfSession(sessionId)
+    if (owner) return owner.id
     const active = this.projectStore.get().activeProjectId
     if (active && this.projects.some((p) => p.id === active && isProjectRootAvailable(p.root)))
       return active
@@ -2361,7 +2371,23 @@ export class AppContext {
     for (const p of this.projects) {
       if (!isProjectRootAvailable(p.root)) continue
       try {
-        if (this.sessionStoreOf(p.id).meta(sessionId)) return p
+        // hasSession 会核对文件是否属于本项目：同名残留索引不能抢走路由。
+        if (this.sessionStoreOf(p.id).hasSession(sessionId)) return p
+      } catch {
+        /* 目录不可读：跳过 */
+      }
+    }
+    return null
+  }
+
+  /** 索引级会话定位：确认文件归属后返回元数据，供路由/重命名避免整份读取。 */
+  sessionMeta(sessionId: string): SessionIndexEntry | null {
+    if (!sessionId) return null
+    for (const p of this.projects) {
+      if (!isProjectRootAvailable(p.root)) continue
+      try {
+        const store = this.sessionStoreOf(p.id)
+        if (store.hasSession(sessionId)) return store.meta(sessionId) ?? null
       } catch {
         /* 目录不可读：跳过 */
       }
@@ -2373,7 +2399,9 @@ export class AppContext {
     for (const p of this.projects) {
       if (!isProjectRootAvailable(p.root)) continue
       try {
-        const s = this.sessionStoreOf(p.id).get(sessionId)
+        const store = this.sessionStoreOf(p.id)
+        if (!store.meta(sessionId)) continue
+        const s = store.get(sessionId)
         if (s) return s
       } catch {
         /* 目录不可读：跳过 */

@@ -91,7 +91,7 @@ function WorkspaceHeader(): React.JSX.Element {
   const title = useStore((s) => s.activeSession?.title)
   const providerName = useStore((s) => s.tabs.find((t) => t.id === s.activeTabId)?.providerName)
   const setPure = useStore((s) => s.setPure)
-  const stop = useStore((s) => s.stop)
+  const stopAll = useStore((s) => s.stopAll)
   const running = useStore(
     (s) =>
       s.runningSessionIds.length > 0 ||
@@ -130,7 +130,7 @@ function WorkspaceHeader(): React.JSX.Element {
           {running ? '任务运行中' : '就绪'}
         </span>
         {running && (
-          <button className="btn btn-sm btn-danger" onClick={() => void stop('all')}>
+          <button className="btn btn-sm btn-danger" onClick={() => void stopAll()}>
             全部停止
           </button>
         )}

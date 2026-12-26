@@ -17,7 +17,7 @@ import hljs from 'highlight.js'
 import { useStore, useActiveProject, WEB_MODE, type ReviewFile } from '../store'
 import { api } from '../api'
 import { waitWebviewWcId, webviewWcId } from '../webviews'
-import { stripCitationMarkers, stripToolArtifacts } from '../textClean'
+import { codeFences, stripCitationMarkers, stripToolArtifacts } from '../textClean'
 import { toolLabel } from '../toolLabels'
 import { canSubmitPrompt } from '../composerState'
 import { ToolCard } from './ToolCard'
@@ -92,6 +92,11 @@ const MarkdownContent = memo(function MarkdownContent({
   text: string
   streaming?: boolean
 }): React.JSX.Element {
+  // 普通单行不必每个片段都建立 Markdown/数学解析器。只放行无歧义的文字与标点，
+  // 追加语法标记后整段立即回到标准解析路径，最终正文也仍走完整解析。
+  if (streaming && /^[\p{L}\p{N}][\p{L}\p{M}\p{N} ，。！？；：“”‘’、（）《》…—,;!?']*$/u.test(text)) {
+    return <p>{text}</p>
+  }
   return (
     <ReactMarkdown
       remarkPlugins={[remarkGfm, remarkMath]}
@@ -117,14 +122,11 @@ const MarkdownContent = memo(function MarkdownContent({
               html = ''
             }
           }
-          return (
-            <pre>
-              {html ? (
-                <code dangerouslySetInnerHTML={{ __html: html }} />
-              ) : (
-                <code>{children}</code>
-              )}
-            </pre>
+          // react-markdown 已为围栏生成 pre，重复包裹会让收尾时内边距和高度跳变。
+          return html ? (
+            <code dangerouslySetInnerHTML={{ __html: html }} />
+          ) : (
+            <code>{children}</code>
           )
         }
       }}
@@ -136,11 +138,9 @@ const MarkdownContent = memo(function MarkdownContent({
 
 /** 正文渲染：工具调用块由下方 ToolCard 表达，这里只渲染清理后的 markdown */
 const TurnBody = memo(function TurnBody({ text }: { text: string }): React.JSX.Element {
-  const cleaned = stripCitationMarkers(stripToolArtifacts(text))
-  if (!cleaned) return <></>
   return (
     <div className="markdown-body">
-      <MarkdownContent text={cleaned} />
+      <MarkdownContent text={text} />
     </div>
   )
 })
@@ -410,7 +410,8 @@ const visibleTextCache = new WeakMap<ChatTurn, string>()
 function visibleTextOf(turn: ChatTurn): string {
   let text = visibleTextCache.get(turn)
   if (text === undefined) {
-    text = stripToolArtifacts(turn.text).trim()
+    // 渲染、去重与复制共用同一份正文，不能 trim 掉首行代码缩进。
+    text = stripCitationMarkers(stripToolArtifacts(turn.text))
     visibleTextCache.set(turn, text)
   }
   return text
@@ -462,6 +463,8 @@ function dedupeAssistantTurns(list: ChatTurn[]): ChatTurn[] {
       if (!prev || prev.role !== 'assistant') continue
       const prevKey = keyOf(prev)
       if (!prevKey) continue
+      // 工具轮不可替换，但其中的一小段说明也不能吞掉更长的最终答复。
+      if (prev.toolResults?.length && key.length > prevKey.length) continue
       // 初始化回复可能被抓成一条残缺、一条完整；只保留更完整的那条
       if (isInitAck(turn.text) && isInitAck(prev.text)) {
         duplicateOf = j
@@ -526,46 +529,65 @@ function ActionButton({
   )
 }
 
-/** 流式中的 lidow 工具块：还没闭合也要立刻隐藏，不能先把整段 JSON 甩给用户看 */
-function stripStreamingToolBlocks(text: string): string {
-  return text
-    .replace(/```\s*lidow[\s\S]*?(?:```|$)/gi, '')
-    .replace(/lidow复制下载[\s\S]*?(?:```|$)/gi, '')
-    .trim()
-}
+const STREAM_WINDOW_CHARS = 12_000
 
-/**
- * 把流式 markdown 切成「稳定块」：空白行（代码围栏内不算）之后的部分已经定稿，
- * 只有最后一块还会继续增长。列表/引用/公式块在空行处不断开，保证流式与最终排版一致。
- */
-function splitStreamingMarkdown(text: string): string[] {
-  const out: string[] = []
-  let buf: string[] = []
-  let fence = ''
-  const flush = (): void => {
-    if (buf.length === 0) return
-    const block = buf.join('\n')
-    buf = []
-    if (out.length > 0 && /^\s*(?:[-*+]|\d+[.)]|>|\$\$|\|)/.test(block)) {
-      out[out.length - 1] += `\n\n${block}`
-    } else {
-      out.push(block)
+type StreamBlock = { offset: number; text: string; code?: boolean }
+
+/** 以清理后的绝对位置标识段落，窗口左移或出现同文段落都不会让后续节点换位。 */
+function streamingBlocks(raw: string): StreamBlock[] {
+  const text = stripCitationMarkers(stripToolArtifacts(raw))
+  let start = Math.max(0, text.length - STREAM_WINDOW_CHARS)
+  if (start && /[\uDC00-\uDFFF]/.test(text[start]!)) start++
+  const blocks: StreamBlock[] = []
+  if (start) blocks.push({ offset: -1, text: '…（前文较长，仅显示最新内容）' })
+
+  const prose = (from: number, end: number): void => {
+    if (end <= from) return
+    // 窗口可能只剩段间分隔符中的一个换行；下一段的 key 仍从真实段首算起。
+    let offset = from + (/^(?:[ \t]*\r?\n)+/.exec(text.slice(from, end))?.[0].length ?? 0)
+    const flush = (until: number): void => {
+      const part = text.slice(offset, until)
+      if (!part.trim()) return
+      const prev = blocks.at(-1)
+      // 列表、引用、表格和缩进代码等可能跨越空行。
+      if (prev && !prev.code && prev.offset >= from && /^(?: {4}| {0,3}\t|\s*(?:(?:[-*+]|\d+[.)])(?:\s|$)|>|\$\$|\|))/.test(part)) {
+        prev.text = text.slice(prev.offset, until)
+      } else {
+        blocks.push({ offset, text: part })
+      }
     }
+    for (const gap of text.slice(from, end).matchAll(/\r?\n(?:[ \t]*\r?\n)+/g)) {
+      flush(from + gap.index)
+      offset = from + gap.index + gap[0].length
+    }
+    flush(end)
   }
-  for (const line of text.split('\n')) {
-    const marker = /^\s*(```|~~~)/.exec(line)
-    if (marker) {
-      if (!fence) fence = marker[1] ?? '```'
-      else if (line.trim().startsWith(fence)) fence = ''
+
+  // 先认出围栏再截取，防止代码开头滚出窗口时把内容当作标题、链接等。流式代码不高亮。
+  let cursor = start
+  for (const fence of codeFences(text)) {
+    if (fence.end <= start) continue
+    prose(cursor, fence.start)
+    const bodyStart = Math.max(start, fence.body)
+    const body = text.slice(bodyStart, fence.bodyEnd)
+    if (body && fence.quote) {
+      // 保留引用容器，窗口从代码中间开始时补齐首行缺失的引用前缀。
+      const header = text.slice(fence.start, fence.body)
+      const prefix = text[bodyStart - 1] === '\n' ? '' : `${fence.quote} `
+      blocks.push({ offset: fence.start, text: header + prefix + body })
+    } else if (body) {
+      // 与 Markdown 一样只剥掉开栏行的缩进。窗口第一行可能只是长行的后半截。
+      const code = fence.indent
+        ? body.replace(/^ {1,3}/gm, (spaces, offset) =>
+            offset === 0 && text[bodyStart - 1] !== '\n' ? spaces : spaces.slice(fence.indent)
+          )
+        : body
+      blocks.push({ offset: fence.start, text: code, code: true })
     }
-    if (!fence && line.trim() === '') {
-      flush()
-      continue
-    }
-    buf.push(line)
+    cursor = fence.end
   }
-  flush()
-  return out
+  prose(cursor, text.length)
+  return blocks
 }
 
 /**
@@ -577,23 +599,22 @@ function StreamingReply(): React.JSX.Element | null {
   const text = useStore((s) => s.streamingText)
   // 长输出时 markdown 解析降级为可中断更新：输入/滚动不被解析卡住
   const deferred = useDeferredValue(text)
-  // 超长代码/文档在流式阶段只显示最新一段，避免每帧重排几十万字符
-  const visible = stripStreamingToolBlocks(deferred)
-  const shown =
-    visible.length > 12_000 ? `…（前文较长，仅显示最新内容）\n\n${visible.slice(-12_000)}` : visible
+  // 在延迟值变化后才处理窗口。输入或调度导致的中间渲染直接复用上一次的节点。
   const blocks = useMemo(
-    () => splitStreamingMarkdown(stripCitationMarkers(stripToolArtifacts(shown))),
-    [shown]
+    () => streamingBlocks(deferred).map(({ offset, text, code }) =>
+      code ? (
+        <pre key={offset}><code>{text}</code></pre>
+      ) : (
+        <MarkdownContent key={offset} text={text} streaming />
+      )
+    ),
+    [deferred]
   )
   if (!text) return null
   return (
     <div className="streaming-body flex flex-col gap-2">
       {blocks.length > 0 ? (
-        <div className="markdown-body">
-          {blocks.map((block, index) => (
-            <MarkdownContent key={index} text={block} streaming />
-          ))}
-        </div>
+        <div className="markdown-body">{blocks}</div>
       ) : (
         /lidow/i.test(text) && (
           <div className="text-[12px]" style={{ color: 'var(--text-hint)' }}>
@@ -881,6 +902,30 @@ function UploadTile({
   )
 }
 
+/** 输入草稿、拖动输入框时连列表都不必遍历；新快照仍由 TurnItem 按行更新。 */
+const TurnHistory = memo(function TurnHistory({
+  turns,
+  showActions,
+  assistantActionIds,
+  onEditUser
+}: {
+  turns: ChatTurn[]
+  showActions: boolean
+  assistantActionIds: ReadonlySet<string>
+  onEditUser: (text: string, turnId: string) => void
+}) {
+  return turns.map((turn) => (
+    <div key={turn.id} className="turn-row">
+      <TurnItem
+        turn={turn}
+        showActions={showActions}
+        showAssistantActions={showActions && assistantActionIds.has(turn.id)}
+        onEditUser={onEditUser}
+      />
+    </div>
+  ))
+})
+
 export function ChatPanel({ mode = 'pure' }: { mode?: 'pure' | 'workbench' }): React.JSX.Element {
   const activeSession = useStore((s) => s.activeSession)
   const pendingReplySessionId = useStore((s) => s.pendingReplySessionId)
@@ -1077,8 +1122,8 @@ export function ChatPanel({ mode = 'pure' }: { mode?: 'pure' | 'workbench' }): R
   const scrollRef = useRef<HTMLDivElement>(null)
   /** 用户是否停留在底部（用滚动事件维护；更新后再算会因单次增长过大永久失效） */
   const stickRef = useRef(true)
-  /** 程序化贴底时忽略 scroll 事件，避免把「跟随」误判成用户离开底部 */
-  const autoScrollRef = useRef(false)
+  /** 只忽略程序化贴底的实际落点，不屏蔽同帧内用户的上翻。 */
+  const autoScrollRef = useRef<number | null>(null)
   /** 不在底部时露出「回到最新」按钮 */
   const [atBottom, setAtBottom] = useState(true)
 
@@ -1086,13 +1131,10 @@ export function ChatPanel({ mode = 'pure' }: { mode?: 'pure' | 'workbench' }): R
     const el = scrollRef.current
     if (!el) return
     if (!force && !stickRef.current) return
-    autoScrollRef.current = true
     el.scrollTop = el.scrollHeight
+    autoScrollRef.current = el.scrollTop
     stickRef.current = true
     setAtBottom(true)
-    window.requestAnimationFrame(() => {
-      autoScrollRef.current = false
-    })
   }, [])
 
   // DSH 插件经 uiInput.set 下发的输入框内容
@@ -1177,7 +1219,7 @@ export function ChatPanel({ mode = 'pure' }: { mode?: 'pure' | 'workbench' }): R
     )
   }
 
-  const allTurns = useMemo(() => activeSession?.turns ?? [], [activeSession])
+  const allTurns = useMemo(() => activeSession?.turns ?? [], [activeSession?.turns])
   // workbench 模式只显示发生过工具调用的轮次——网页里已有完整对话，这里不重复
   const turns = useMemo(() => {
     const base =
@@ -1287,7 +1329,9 @@ export function ChatPanel({ mode = 'pure' }: { mode?: 'pure' | 'workbench' }): R
     const el = scrollRef.current
     if (!el) return
     const onScroll = (): void => {
-      if (autoScrollRef.current) return
+      const auto = autoScrollRef.current
+      autoScrollRef.current = null
+      if (el.scrollTop === auto) return
       const near = el.scrollHeight - el.scrollTop - el.clientHeight < 120
       stickRef.current = near
       setAtBottom(near)
@@ -1455,13 +1499,13 @@ export function ChatPanel({ mode = 'pure' }: { mode?: 'pure' | 'workbench' }): R
       path: a.key,
       preview: a.preview
     }))
-    // 发送失败必须把草稿还给用户：之前先清空输入框、异常又被 void 吞掉，
-    // 一条消息和附件会凭空消失
+    // 只在发送目标的输入框仍为空时还原原始草稿，不覆盖迟到期间的新输入。
+    let draftSessionId = session?.id
     const guarded = async (run: () => Promise<void>): Promise<void> => {
       try {
         await run()
       } catch (e) {
-        setInput(text)
+        if (useStore.getState().activeSession?.id === draftSessionId) setInput((draft) => draft || input)
         useStore
           .getState()
           .notice(`发送失败：${e instanceof Error ? e.message : String(e)}`, 'error')
@@ -1482,6 +1526,7 @@ export function ChatPanel({ mode = 'pure' }: { mode?: 'pure' | 'workbench' }): R
       await guarded(async () => {
         const created = await useStore.getState().createSession(providerId)
         if (!created) throw new Error('创建会话失败')
+        draftSessionId = created.id
         await useStore
           .getState()
           .openProviderTab(created.providerId, created.id, created.accountId)
@@ -1493,9 +1538,12 @@ export function ChatPanel({ mode = 'pure' }: { mode?: 'pure' | 'workbench' }): R
     if (text === '/compact') {
       try {
         const next = await api.compactSession(session.id)
-        useStore.setState({ activeSession: next })
+        // 切回同一会话或收到新轮次时，id 不变，但已经不是发起压缩的快照。
+        if (useStore.getState().activeSession === session && next.id === session.id) {
+          useStore.setState({ activeSession: next })
+        }
       } catch (e) {
-        setInput(text)
+        if (useStore.getState().activeSession === session) setInput((draft) => draft || text)
         useStore
           .getState()
           .notice(`压缩失败：${e instanceof Error ? e.message : String(e)}`, 'error')
@@ -1585,8 +1633,12 @@ export function ChatPanel({ mode = 'pure' }: { mode?: 'pure' | 'workbench' }): R
         {!auxPanel && <PureToolbar />}
       </div>
 
-      {/* 消息区 */}
-      <div ref={scrollRef} className="stable-gutter flex-1 overflow-y-auto">
+      {/* 跟随时由 ResizeObserver 贴底；上翻后才让浏览器锚定正在阅读的旧段落。 */}
+      <div
+        ref={scrollRef}
+        className="stable-gutter flex-1 overflow-y-auto"
+        style={{ overflowAnchor: atBottom ? 'none' : 'auto' }}
+      >
         <div
           ref={contentRef}
           className="mx-auto flex min-h-full max-w-[780px] flex-col gap-5 px-6 py-7"
@@ -1702,16 +1754,12 @@ export function ChatPanel({ mode = 'pure' }: { mode?: 'pure' | 'workbench' }): R
             </div>
           )}
 
-          {turns.map((t) => (
-            <div key={t.id} className="turn-row">
-              <TurnItem
-                turn={t}
-                showActions={mode === 'pure'}
-                showAssistantActions={mode === 'pure' && assistantActionIds.has(t.id)}
-                onEditUser={startEdit}
-              />
-            </div>
-          ))}
+          <TurnHistory
+            turns={turns}
+            showActions={mode === 'pure'}
+            assistantActionIds={assistantActionIds}
+            onEditUser={startEdit}
+          />
           {/* 文件变更汇总：按「本轮任务」聚合所有轮次的 diff，展示在活动流末尾 */}
           {taskChangeResults.length > 0 && (
             <ChangeCard results={taskChangeResults} running={lastTurn?.status === 'streaming'} />
@@ -2180,8 +2228,8 @@ export function ChatPanel({ mode = 'pure' }: { mode?: 'pure' | 'workbench' }): R
                 })
             }}
             onKeyDown={(e) => {
-              // 中文输入法回车确认候选词时不能直接发送
-              if (e.nativeEvent.isComposing) return
+              // 候选确认键有时在 compositionend 后到达，此时仍带 IME 键码 229。
+              if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return
               if (slashOpen && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
                 e.preventDefault()
                 const n = slashFiltered.length

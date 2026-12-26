@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { AgentLoop } from '@main/bridge/loop'
 import type { AppSettings, ChatTurn, Session } from '@shared/types'
 import type { ToolRegistry } from '@main/tools/registry'
+import type { ToolContext } from '@main/tools/types'
 
 const TOOL_REPLY = '继续处理。\n\n```lidow\n{"tool":"read","input":{"path":"a.txt"}}\n```'
 
@@ -42,33 +43,82 @@ function makeSettings(): AppSettings {
   }
 }
 
-function makeHarness(opts: { hang?: boolean; intervalMs?: number; replies?: string[] } = {}): {
+function deferred<T = void>() {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>((r) => { resolve = r })
+  return { promise, resolve }
+}
+
+type PendingReply = {
+  sessionId: string
+  onChunk: (partial: string, tps: number) => void
+  resolve: (text: string) => void
+  reject: (error: Error) => void
+}
+
+function makeHarness(opts: {
+  hang?: boolean
+  intervalMs?: number
+  replies?: string[]
+  waitPageIdle?: () => Promise<void>
+  sendAck?: Promise<void>
+  onTool?: (signal?: AbortSignal) => Promise<void>
+  contextExhausted?: boolean
+  createSessionId?: string
+  hangContinuation?: boolean
+} = {}): {
   loop: AgentLoop
-  session: () => Session
-  addTurn: (turn: ChatTurn) => void
+  settings: AppSettings
+  replyWaiting: Promise<PendingReply>
+  continuationWaiting: Promise<PendingReply>
+  session: (sid?: string) => Session
+  addTurn: (turn: ChatTurn, sid?: string) => void
+  patchTurn: (sid: string, turnId: string, patch: Partial<ChatTurn>) => Session
   prompts: string[]
   notifyDone: ReturnType<typeof vi.fn>
   runs: string[]
   stopState: () => { aborted: boolean; suppressed: boolean }
+  abortedSessions: string[]
+  suppressedSessions: string[]
+  interrupts: { sessionId: string; force: boolean }[]
   events: { type: string; sessionId: string; running?: boolean }[]
 } {
-  let session: Session = {
-    id: 'sess_1',
-    projectId: 'proj_1',
-    title: '长任务',
-    providerId: 'deepseek',
-    createdAt: Date.now(),
-    updatedAt: Date.now(),
-    compactedTurns: 0,
-    systemPromptSent: true,
-    turns: []
+  const sessions: Record<string, Session> = {
+    sess_1: {
+      id: 'sess_1',
+      projectId: 'proj_1',
+      title: '长任务',
+      providerId: 'deepseek',
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      compactedTurns: 0,
+      systemPromptSent: true,
+      turns: []
+    }
+  }
+  const sessionOf = (sid = 'sess_1'): Session => {
+    const found = sessions[sid]
+    if (!found) throw new Error(`未知会话: ${sid}`)
+    return found
+  }
+  const updateSession = (sid: string, fn: (s: Session) => Session): Session => {
+    const next = fn(sessionOf(sid))
+    sessions[sid] = next
+    return next
   }
   const prompts: string[] = []
   const notifyDone = vi.fn()
   const runs: string[] = []
   const stopState = { aborted: false, suppressed: false }
+  const abortedSessions: string[] = []
+  const suppressedSessions: string[] = []
+  const interrupts: { sessionId: string; force: boolean }[] = []
   const events: { type: string; sessionId: string; running?: boolean }[] = []
-  let rejectReply: ((e: Error) => void) | null = null
+  const replyWaiting = deferred<PendingReply>()
+  const continuationWaiting = deferred<PendingReply>()
+  const pendingRejects = new Map<string, (error: Error) => void>()
+  let contextExhaustedUsed = false
+  let continuationHung = false
   const settings = { ...makeSettings(), webSendIntervalMs: opts.intervalMs ?? 0 }
   const tools = {
     get: (name: string) =>
@@ -78,8 +128,9 @@ function makeHarness(opts: { hang?: boolean; intervalMs?: number; replies?: stri
             description: '',
             parameters: {},
             dangerLevel: 'safe' as const,
-            run: async () => {
+            run: async (_input: unknown, { signal }: ToolContext) => {
               runs.push(name)
+              if (opts.onTool) await opts.onTool(signal)
               return { ok: true, output: 'ok' }
             }
           }
@@ -87,22 +138,15 @@ function makeHarness(opts: { hang?: boolean; intervalMs?: number; replies?: stri
     names: () => ['read']
   } as unknown as ToolRegistry
   const store = {
-    get: () => session,
-    appendTurn: (_sid: string, turn: ChatTurn) => {
-      session = { ...session, turns: [...session.turns, turn], updatedAt: Date.now() }
-      return session
-    },
-    patchTurn: (_sid: string, turnId: string, patch: Partial<ChatTurn>) => {
-      session = {
-        ...session,
-        turns: session.turns.map((t) => (t.id === turnId ? { ...t, ...patch } : t))
-      }
-      return session
-    },
-    update: (_sid: string, fn: (s: Session) => Session) => {
-      session = fn(session)
-      return session
-    }
+    get: (sid: string) => sessions[sid] ?? null,
+    appendTurn: (sid: string, turn: ChatTurn) =>
+      updateSession(sid, (s) => ({ ...s, turns: [...s.turns, turn], updatedAt: Date.now() })),
+    patchTurn: (sid: string, turnId: string, patch: Partial<ChatTurn>) =>
+      updateSession(sid, (s) => ({
+        ...s,
+        turns: s.turns.map((t) => (t.id === turnId ? { ...t, ...patch } : t))
+      })),
+    update: updateSession
   }
   const loop = new AgentLoop({
     store,
@@ -121,19 +165,54 @@ function makeHarness(opts: { hang?: boolean; intervalMs?: number; replies?: stri
           permissionMode: 'full'
         }
       }) as never,
-    createSession: () => {
-      throw new Error('not used')
+    createSession: (projectId, providerId, parentSessionId, accountId) => {
+      if (!opts.createSessionId) throw new Error('not used')
+      const next: Session = {
+        id: opts.createSessionId,
+        projectId,
+        title: '新会话',
+        providerId,
+        accountId,
+        parentSessionId,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        compactedTurns: 0,
+        turns: []
+      }
+      sessions[next.id] = next
+      return next
     },
     confirm: async () => true,
     sendToPage: async (_sid, text) => {
       prompts.push(text)
+      if (opts.sendAck) await opts.sendAck
     },
-    awaitReply: async () => {
+    waitPageIdle: opts.waitPageIdle,
+    awaitReply: async (sid, onChunk) => {
       // awaitReply 在 sendToPage 之前注册：让出一个微任务再读取本轮提示
       await Promise.resolve()
-      if (opts.hang) {
-        return new Promise<string>((_resolve, reject) => {
-          rejectReply = reject
+      if (opts.contextExhausted && !contextExhaustedUsed) {
+        contextExhaustedUsed = true
+        throw new Error('context_exhausted')
+      }
+      if (
+        (opts.hang && prompts.length === 1) ||
+        (opts.hangContinuation && sid === opts.createSessionId && !continuationHung)
+      ) {
+        if (sid === opts.createSessionId) continuationHung = true
+        return new Promise<string>((resolve, reject) => {
+          const done = (text: string): void => {
+            pendingRejects.delete(sid)
+            resolve(text)
+          }
+          const fail = (error: Error): void => {
+            pendingRejects.delete(sid)
+            reject(error)
+          }
+          const pending: PendingReply = { sessionId: sid, onChunk, resolve: done, reject: fail }
+          pendingRejects.set(sid, fail)
+          replyWaiting.resolve(pending)
+          if (sid === opts.createSessionId) continuationWaiting.resolve(pending)
         })
       }
       const planned = opts.replies?.[prompts.length - 1]
@@ -144,13 +223,17 @@ function makeHarness(opts: { hang?: boolean; intervalMs?: number; replies?: stri
       }
       return TOOL_REPLY
     },
-    interruptPage: () => undefined,
-    abortReply: () => {
-      stopState.aborted = true
-      rejectReply?.(new Error('用户中止了生成'))
+    interruptPage: (sid, force = false) => {
+      interrupts.push({ sessionId: sid, force })
     },
-    suppressPage: () => {
+    abortReply: (sid) => {
+      stopState.aborted = true
+      abortedSessions.push(sid)
+      pendingRejects.get(sid)?.(new Error('用户中止了生成'))
+    },
+    suppressPage: (sid) => {
       stopState.suppressed = true
+      suppressedSessions.push(sid)
     },
     abandonReply: () => undefined,
     toolMask: () => undefined,
@@ -169,17 +252,24 @@ function makeHarness(opts: { hang?: boolean; intervalMs?: number; replies?: stri
     takeThinking: () => '',
     rebindToSession: async () => undefined
   })
-  const addTurn = (turn: ChatTurn): void => {
-    session = { ...session, turns: [...session.turns, turn], updatedAt: Date.now() }
+  const addTurn = (turn: ChatTurn, sid = 'sess_1'): void => {
+    updateSession(sid, (s) => ({ ...s, turns: [...s.turns, turn], updatedAt: Date.now() }))
   }
   return {
     loop,
-    session: () => session,
+    settings,
+    replyWaiting: replyWaiting.promise,
+    continuationWaiting: continuationWaiting.promise,
+    session: sessionOf,
     addTurn,
+    patchTurn: store.patchTurn,
     prompts,
     notifyDone,
     runs,
     stopState: () => stopState,
+    abortedSessions,
+    suppressedSessions,
+    interrupts,
     events
   }
 }
@@ -268,9 +358,9 @@ describe('重启后的最终回答恢复', () => {
   })
 
   it('停止生成会立即中止等待并压制网页后续事件', async () => {
-    const { loop, session, stopState, events } = makeHarness({ hang: true })
+    const { loop, session, stopState, events, replyWaiting } = makeHarness({ hang: true })
     const runPromise = loop.run('sess_1', '长任务')
-    await new Promise((r) => setTimeout(r, 30))
+    await replyWaiting
     expect(loop.isRunning('sess_1')).toBe(true)
     loop.stop('sess_1', 'generate')
     await runPromise
@@ -347,6 +437,219 @@ describe('重启后的最终回答恢复', () => {
     )
     expect(session().turns).toHaveLength(2)
     expect(session().turns[1]!.think).toContain('信息足够')
+  })
+})
+
+describe('分级停止', () => {
+  it('waitPageIdle 尚未返回时全部停止，页面空闲后也不发送', async () => {
+    const waiting = deferred()
+    const idle = deferred()
+    const { loop, prompts } = makeHarness({
+      waitPageIdle: () => {
+        waiting.resolve()
+        return idle.promise
+      },
+      replies: ['已完成']
+    })
+    const run = loop.run('sess_1', '等待页面空闲')
+    await waiting.promise
+    loop.stop('sess_1', 'all')
+    idle.resolve()
+    await run
+    expect(prompts).toEqual([])
+    expect(loop.isRunning('sess_1')).toBe(false)
+  })
+
+  it('全部停止取消等待中的回复，启用重试也不调度或重发', async () => {
+    const { loop, settings, replyWaiting, prompts, events, stopState } = makeHarness({
+      hang: true, replies: ['', '已完成']
+    })
+    settings.retry.enabled = true
+    const run = loop.run('sess_1', '等待回复')
+    await replyWaiting
+    loop.stop('sess_1', 'all')
+    await run
+    expect(stopState()).toEqual({ aborted: true, suppressed: true })
+    expect.soft(events).not.toContainEqual(expect.objectContaining({ type: 'task-status', phase: 'retry' }))
+    expect(prompts).toEqual(['等待回复'])
+    expect(loop.isRunning('sess_1')).toBe(false)
+  })
+
+  it.each(['all', 'generate'] as const)('等待发送确认期间停止 %s，丢弃已排队的流式片段', async (level) => {
+    vi.useFakeTimers()
+    try {
+      const ack = deferred()
+      const { loop, replyWaiting, events } = makeHarness({ hang: true, sendAck: ack.promise })
+      const run = loop.run('sess_1', '等待发送确认')
+      const { onChunk } = await replyWaiting
+      onChunk('正常片段', 1)
+      await vi.advanceTimersByTimeAsync(120)
+      onChunk('停止前排队的片段', 2)
+      loop.stop('sess_1', level)
+      await vi.advanceTimersByTimeAsync(120)
+      ack.resolve()
+      await run
+      const chunks = events.filter((e) => e.type === 'turn-chunk')
+      expect(chunks).toHaveLength(1)
+      expect(chunks[0]).toMatchObject({ sessionId: 'sess_1', text: '正常片段', tps: 1 })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('全部停止后发送确认尚未返回，看门狗也不能再催继续', async () => {
+    vi.useFakeTimers()
+    try {
+      const ack = deferred()
+      const { loop, settings, replyWaiting, prompts } = makeHarness({ hang: true, sendAck: ack.promise })
+      settings.watchdog.enabled = true
+      const run = loop.run('sess_1', '等待发送确认')
+      await replyWaiting
+      loop.stop('sess_1', 'all')
+      await vi.advanceTimersByTimeAsync(settings.watchdog.idleMs)
+      ack.resolve()
+      await run
+      expect(prompts).toEqual(['等待发送确认'])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it.each([
+    { level: 'all', fromPage: false, aborted: true, sends: 1 },
+    { level: 'all', fromPage: true, aborted: true, sends: 0 },
+    { level: 'tool', fromPage: false, aborted: true, sends: 2 },
+    { level: 'auto-loop', fromPage: false, aborted: false, sends: 1 }
+  ] as const)('工具批次中停止 $level（网页直发：$fromPage）：剩余调用和自动回传按级别处理', async ({ level, fromPage, aborted, sends }) => {
+    const started = deferred<AbortSignal | undefined>()
+    const finish = deferred()
+    const batch = `${TOOL_REPLY}\n${TOOL_REPLY}`
+    const { loop, runs, prompts, notifyDone, stopState } = makeHarness({
+      replies: fromPage ? ['已完成'] : [batch, '已完成'],
+      onTool: (signal) => {
+        started.resolve(signal)
+        return finish.promise
+      }
+    })
+    const run = fromPage ? loop.adoptExternalReply('sess_1', batch) : loop.run('sess_1', '批量任务')
+    const signal = await started.promise
+    loop.stop('sess_1', level)
+    finish.resolve()
+    await run
+    expect(signal?.aborted).toBe(aborted)
+    expect(stopState().suppressed).toBe(level === 'all')
+    expect.soft(runs).toEqual(['read'])
+    expect(prompts).toHaveLength(sends)
+    expect(notifyDone).toHaveBeenCalledTimes(level === 'tool' ? 1 : 0)
+  })
+
+  it.each(['run', 'adoptExternalReply'] as const)('%s 全部停止后不再发送自动压缩请求', async (entry) => {
+    const { loop, settings, addTurn, replyWaiting, prompts } = makeHarness({
+      hang: true, replies: ['', '摘要']
+    })
+    settings.autoCompact = true
+    settings.compactThreshold = 1
+    for (let i = 0; i < 9; i++) {
+      addTurn({ id: `u${i}`, role: 'user', text: '历史轮次', ts: i, status: 'done' })
+    }
+    const run = entry === 'run' ? loop.run('sess_1', '长任务') : loop.adoptExternalReply('sess_1', TOOL_REPLY)
+    await replyWaiting
+    loop.stop('sess_1', 'all')
+    await run
+    expect(prompts).toHaveLength(1)
+  })
+})
+
+describe('上下文耗尽续接', () => {
+  it('续接后新会话等待中 stop(newId) 会中止等待且不重试', async () => {
+    const { loop, settings, continuationWaiting, prompts, events, abortedSessions, suppressedSessions, interrupts, stopState } = makeHarness({
+      contextExhausted: true,
+      createSessionId: 'sess_2',
+      hangContinuation: true,
+      // 若错误地进入重试，第三次回复立即结束，避免红测试悬挂
+      replies: ['未使用', '未使用', '已完成']
+    })
+    settings.autoContinue.enabled = true
+    settings.retry.enabled = true
+    const run = loop.run('sess_1', '原始任务')
+    await continuationWaiting
+    expect(prompts).toHaveLength(2)
+    expect.soft(loop.isRunning('sess_1')).toBe(false)
+    expect.soft(loop.isRunning('sess_2')).toBe(true)
+    loop.stop('sess_2', 'generate')
+    await run
+    expect(prompts).toHaveLength(2)
+    expect(events.filter((e) => e.type === 'task-status')).not.toContainEqual(
+      expect.objectContaining({ phase: 'retry' })
+    )
+    expect(abortedSessions).toEqual(['sess_2'])
+    expect(suppressedSessions).toEqual(['sess_2'])
+    expect(interrupts).toEqual([{ sessionId: 'sess_2', force: true }])
+    expect(stopState()).toEqual({ aborted: true, suppressed: true })
+    expect(loop.isRunning('sess_1')).toBe(false)
+    expect(loop.isRunning('sess_2')).toBe(false)
+  })
+
+  it('续接后旧会话 id 停止不再误伤新会话等待', async () => {
+    const { loop, settings, continuationWaiting, prompts, abortedSessions, suppressedSessions, session } = makeHarness({
+      contextExhausted: true,
+      createSessionId: 'sess_2',
+      hangContinuation: true
+    })
+    settings.autoContinue.enabled = true
+    const run = loop.run('sess_1', '原始任务')
+    const reply = await continuationWaiting
+    expect(prompts).toHaveLength(2)
+    expect.soft(loop.isRunning('sess_1')).toBe(false)
+    expect.soft(loop.isRunning('sess_2')).toBe(true)
+    loop.stop('sess_1', 'generate')
+    expect.soft(loop.isRunning('sess_2')).toBe(true)
+    expect.soft(abortedSessions).toEqual(['sess_1'])
+    expect.soft(suppressedSessions).toEqual(['sess_1'])
+    reply.resolve('新会话完成')
+    await run
+    expect(prompts).toHaveLength(2)
+    expect(session('sess_2').turns.at(-1)).toMatchObject({ role: 'assistant', text: '新会话完成' })
+    expect(abortedSessions).not.toContain('sess_2')
+    expect(suppressedSessions).not.toContain('sess_2')
+    expect(loop.isRunning('sess_2')).toBe(false)
+  })
+})
+
+describe('上下文压缩快照', () => {
+  function startCompact() {
+    const h = makeHarness({ hang: true })
+    for (let i = 0; i < 10; i++) {
+      h.addTurn({ id: `u${i}`, role: 'user', text: `第 ${i} 条`, ts: i, status: 'done' })
+    }
+    const compact = h.loop.compactNow('sess_1')
+    return { ...h, compact }
+  }
+
+  it('等待摘要期间追加一轮，原本保留的八轮和新增轮次都不丢失', async () => {
+    const { replyWaiting, compact, session, addTurn, patchTurn, prompts } = startCompact()
+    const reply = await replyWaiting
+    expect(prompts[0]).toContain('第 1 条')
+    expect(prompts[0]).not.toContain('第 2 条')
+    patchTurn('sess_1', 'u2', { text: '保留区已更新' })
+    addTurn({ id: 'new', role: 'user', text: '新消息', ts: 10, status: 'done' })
+    const retained = session().turns.slice(2)
+    reply.resolve('前两轮摘要')
+    await compact
+    expect(session().compactedTurns).toBe(2)
+    expect(session().turns[0]?.text).toContain('前两轮摘要')
+    expect(session().turns.slice(1)).toEqual(retained)
+  })
+
+  it('等待摘要期间同 ID 的前缀内容已更新，放弃过期摘要', async () => {
+    const { replyWaiting, compact, session, patchTurn, events } = startCompact()
+    const reply = await replyWaiting
+    patchTurn('sess_1', 'u1', { text: '修订后的正文' })
+    const current = session()
+    reply.resolve('过期摘要')
+    await compact
+    expect(session()).toEqual(current)
+    expect(events.some((e) => e.type === 'session-updated')).toBe(false)
   })
 })
 

@@ -87,6 +87,16 @@ export class NativeCapture {
     this.releaseLease()
   }
 
+  /** 仅放弃当前轮的读取，不中止网页请求，也不拆掉下一轮要复用的观察器。 */
+  discardPending(): void {
+    if (!this.requests.size) return
+    for (const request of this.requests.values()) this.clearRequest(request)
+    this.requests.clear()
+    if (this.progressTimer) clearTimeout(this.progressTimer)
+    this.progressTimer = undefined
+    this.state('idle', false)
+  }
+
   private async initialize(): Promise<void> {
     if (!this.spec || this.target.isDestroyed()) {
       this.setUnavailable(this.spec ? 'WebContents is destroyed' : 'Unsupported provider')
@@ -184,7 +194,11 @@ export class NativeCapture {
     if (!url || !this.spec.origins.includes(url.origin)) return
     if (documentURL && URL.parse(documentURL)?.origin !== url.origin) return
     if (this.spec.isStopStream?.(url.pathname, input.method)) {
-      for (const request of this.requests.values()) request.stopped = true
+      // 停止意图已明确，不能等到 EOF 才通知等待方；期间可能还会收到旧分片。
+      for (const request of [...this.requests.values()]) {
+        request.stopped = true
+        request.stream.finish(true)
+      }
       return
     }
     if (!this.spec.isCompletion(url.pathname, input.method)) return
@@ -297,9 +311,8 @@ export class NativeCapture {
     if (!this.isLive(request)) return
     this.requests.delete(request.id)
     this.clearRequest(request)
-    // A stop is not an empty-response failure, even if the server ends with DONE.
-    if (request.stopped) reason = undefined
-    this.emitStream(snapshot, !reason && !request.stopped)
+    // 停止只发终态；重放最后一个快照会再次唤醒纯净模式。
+    if (!request.stopped) this.emitStream(snapshot, !reason)
     if (reason) {
       this.emit({ type: 'net-error', text: snapshot.text, reason })
     } else {

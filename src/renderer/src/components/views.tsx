@@ -148,9 +148,23 @@ export function ProjectsView(): React.JSX.Element {
   const [removeWebChats, setRemoveWebChats] = useState(false)
   const [removing, setRemoving] = useState(false)
   const missingCount = projects.filter((p) => p.missing).length
+  const mounted = useRef(false)
+  const refreshSeq = useRef(0)
   const refreshProjects = async (): Promise<void> => {
+    if (!mounted.current) return
+    const seq = ++refreshSeq.current
+    const { projects: beforeProjects, activeProjectId: beforeId } = useStore.getState()
     try {
       const st = await api.getAppState()
+      const current = useStore.getState()
+      // 进页、弹窗和移除共用序号；期间 store 也可能独立切换项目或更新列表。
+      if (
+        seq !== refreshSeq.current ||
+        current.activeProjectId !== beforeId ||
+        current.projects !== beforeProjects
+      ) {
+        return
+      }
       useStore.setState({ projects: st.projects, activeProjectId: st.activeProjectId })
     } catch {
       /* 主进程重启中：保留现有列表 */
@@ -158,12 +172,12 @@ export function ProjectsView(): React.JSX.Element {
   }
   // 进入工作区时重新检测目录：用户可能在应用运行时删掉了项目文件夹
   useEffect(() => {
-    void api
-      .getAppState()
-      .then((st) =>
-        useStore.setState({ projects: st.projects, activeProjectId: st.activeProjectId })
-      )
-      .catch(() => undefined)
+    mounted.current = true
+    void refreshProjects()
+    return () => {
+      mounted.current = false
+      refreshSeq.current++
+    }
   }, [])
   const pick = async (): Promise<void> => {
     const dir = await api.pickDirectory()

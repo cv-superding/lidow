@@ -123,6 +123,14 @@ describe('NativeStream (real provider specs, no injected page code)', () => {
     }
   })
 
+  it('does not complete a partial reply when an SSE error event carries a JSON string', () => {
+    const { decoder, onFinish, onError } = stream()
+    decoder.push(Buffer.from(frame({ v: '半截' }) + 'event: error\ndata: "failed"\n\ndata: [DONE]\n\n'))
+    decoder.finish()
+    expect(onError).toHaveBeenCalledExactlyOnceWith('server_error', expect.objectContaining({ text: '半截' }))
+    expect(onFinish).not.toHaveBeenCalled()
+  })
+
   it('caps the total raw response bytes and reports a single explicit error', () => {
     const { decoder, onFinish, onError } = stream('deepseek', 40)
     decoder.push(Buffer.from('data: ' + 'x'.repeat(41)))

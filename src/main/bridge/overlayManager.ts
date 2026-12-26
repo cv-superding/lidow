@@ -44,6 +44,8 @@ interface Channel {
   netText?: string
   /** 本轮已有权威终态，忽略页面补绘产生的重复流，直到下一次发送。 */
   nativeSettled?: boolean
+  /** 停止或切换页面时取消仍在排队、等待加载的发送。 */
+  pendingSends?: Set<AbortController>
   /** DOM stream-end 兜底 resolve 定时器 */
   domFallbackTimer?: NodeJS.Timeout
   /** 上一轮的服务端累计 token（accumulated_token_usage 是会话累计值，本轮消耗 = 差值） */
@@ -258,19 +260,104 @@ export class OverlayManager {
     return ch
   }
 
+  private clearDomFallback(ch: Channel): void {
+    if (ch.domFallbackTimer) clearTimeout(ch.domFallbackTimer)
+    ch.domFallbackTimer = undefined
+  }
+
+  private beginReply(ch: Channel): void {
+    this.clearDomFallback(ch)
+    this.clearErrorGrace(ch)
+    this.startTs.delete(ch.webContentsId)
+    ch.nativeSettled = false
+    ch.lidowStopped = false
+    ch.lastResolvedText = undefined
+    ch.netText = undefined
+    ch.netError = undefined
+    ch.thinkBuf = undefined
+    ch.streamBuf = ''
+  }
+
+  private endReply(ch: Channel): void {
+    this.clearDomFallback(ch)
+    this.clearErrorGrace(ch)
+    ch.nativeSettled = true
+    ch.lastActivityAt = Date.now()
+    ch.lastReplyEndAt = ch.lastActivityAt
+  }
+
+  private abortReason(signal: AbortSignal): Error {
+    const reason: unknown = signal.reason
+    return reason instanceof Error ? reason : new Error('发送已取消')
+  }
+
+  /** 可被停止/换绑打断的等待，避免 old send 在页面加载完后继续下发。 */
+  private delay(ms: number, signal?: AbortSignal): Promise<void> {
+    return new Promise((resolve, reject) => {
+      if (signal?.aborted) { reject(this.abortReason(signal)); return }
+      const onAbort = (): void => {
+        clearTimeout(timer)
+        reject(this.abortReason(signal!))
+      }
+      const timer = setTimeout(() => {
+        signal?.removeEventListener('abort', onAbort)
+        resolve()
+      }, ms)
+      signal?.addEventListener('abort', onAbort, { once: true })
+    })
+  }
+
+  /** 取消本网页上仍在排队/等待页面加载的发送，旧命令不能落到停止后的会话。 */
+  private cancelSends(ch: Channel, message: string): void {
+    for (const r of [...ch.sendResolvers]) r(false, message)
+    ch.sendResolvers.clear()
+    const pending = ch.pendingSends
+    ch.pendingSends = undefined
+    if (!pending) return
+    for (const controller of [...pending]) {
+      if (!controller.signal.aborted) controller.abort(new Error(message))
+    }
+    pending.clear()
+  }
+
+  /**
+   * 会话换绑/解绑/整页导航：旧等待以 Error 收尾，旧回复、停止压制与累计用量
+   * 都不能带给新会话；否则旧定时器或旧原生终态会抢答新会话的等待。
+   */
+  private resetChannel(ch: Channel | undefined, message: string): void {
+    if (!ch) return
+    this.clearDomFallback(ch)
+    this.clearErrorGrace(ch)
+    this.cancelSends(ch, message)
+    ch.nativeSettled = false
+    ch.suppressed = false
+    ch.lidowStopped = false
+    ch.lastResolvedText = undefined
+    ch.netText = undefined
+    ch.netError = undefined
+    ch.thinkBuf = undefined
+    ch.streamBuf = ''
+    ch.lastAcc = undefined
+    ch.lastActivityAt = undefined
+    ch.lastReplyEndAt = undefined
+    this.startTs.delete(ch.webContentsId)
+    for (const r of ch.replyResolvers) r(new Error(message))
+    ch.replyResolvers.clear()
+    ch.chunkResolvers.clear()
+  }
+
   private handleOverlayEvent(sender: WebContents, payload: OverlayEvent): void {
     const ch = this.channelFor(sender)
-    // 网络已经交付了本轮终态。页面补绘（如代码块按钮、引用）不能再次触发接管。
-    if (ch.nativeSettled && payload.type.startsWith('stream-')) return
+    // 停止后不再把旧事件交给新注册、尚未发送的等待方。成功收尾仍允许快照补全思考。
+    if (ch.suppressed && (payload.type.startsWith('net-') || payload.type === 'page-snapshot')) return
+    if ((ch.suppressed || ch.nativeSettled) && payload.type.startsWith('stream-')) return
     switch (payload.type) {
       case 'stream-start':
-        ch.streamBuf = ''
+        // DOM 可能只是此时才接替中断的原生流，并非新一轮发送：
+        // 只有上一轮已交付（lastResolvedText 仍在）时才清掉旧缓冲。
+        if (ch.lastResolvedText) ch.streamBuf = ''
         ch.lastActivityAt = Date.now()
-        ch.lidowStopped = false
-        // 新一轮开始：上一轮的网络层权威文本不能留到这一轮兜底
-        ch.netText = undefined
-        ch.netError = undefined
-        this.clearErrorGrace(ch)
+        this.rearmErrorGrace(ch)
         break
       case 'stream-chunk': {
         ch.streamBuf = payload.text
@@ -302,8 +389,8 @@ export class OverlayManager {
         ch.streamBuf = payload.text
         ch.lastActivityAt = Date.now()
         ch.lastReplyEndAt = ch.lastActivityAt
+        // 兜底等待期间仍归原等待方，不能把接下来的原生片段当作网页直发。
         for (const r of ch.chunkResolvers) r(payload.text, 0)
-        ch.chunkResolvers.clear()
         if (ch.replyResolvers.size === 0) {
           // 没有等待方：网页侧自己发的消息，或网络 hook 失败后的 DOM 兜底。
           // suppressed = 用户刚点过停止：即使网页还回了一句，也不能再接管。
@@ -314,16 +401,13 @@ export class OverlayManager {
           }
           break
         }
-        if (ch.domFallbackTimer) clearTimeout(ch.domFallbackTimer)
+        // 等 3 秒给原生流优先收尾；新的进展会撤销这次 DOM 兜底。
+        this.clearDomFallback(ch)
         ch.domFallbackTimer = setTimeout(() => {
-          ch.domFallbackTimer = undefined
-          const finalText = ch.netText?.length ? ch.netText : payload.text
-          ch.lastResolvedText = finalText
-          for (const r of ch.replyResolvers) r(finalText)
+          this.endReply(ch)
+          ch.lastResolvedText = payload.text
+          for (const r of ch.replyResolvers) r(payload.text)
           ch.replyResolvers.clear()
-          // 3 秒足够等网络层权威文本（它通常与 DOM 结束同时到达）。
-          // 此前 12 秒会让没有 net hook 的平台每轮都多等 12 秒，且长回复期间
-          // 会被上一轮的 netText 提前 resolve。
         }, 3000)
         break
       }
@@ -333,7 +417,11 @@ export class OverlayManager {
         break
       // ---------- 主进程原生网络采集（不依赖网页脚本）----------
       case 'net-stream': {
-        // 主世界 SSE 增量：直接把完整文本交给等待方（比 DOM 轮询更准更快）
+        // DOM 或看门狗已交付本轮，不用迟到的尾帧重新显示生成中。
+        if (ch.nativeSettled || ch.lastResolvedText) break
+        // 即使正文未变化也要通知等待方续期；只有发生变化的思考快照才需要跨进程发送。
+        const thinkChanged = payload.think !== ch.thinkBuf
+        if (payload.text || payload.think) this.clearDomFallback(ch)
         ch.streamBuf = payload.text
         if (payload.text || payload.think) ch.lastActivityAt = Date.now()
         ch.thinkBuf = payload.think ?? ''
@@ -346,34 +434,22 @@ export class OverlayManager {
           if (sid) this.onPageStream?.(sid, payload.text, tps)
         }
         // 思考过程流式上报（纯净模式折叠块显示）
-        if (payload.think && !ch.suppressed) {
+        if (thinkChanged && payload.think && !ch.suppressed) {
           const sessionId = this.sessionOfWebContents(sender.id)
           if (sessionId) this.onThinkChunk?.(sessionId, payload.think)
         }
         break
       }
       case 'net-response': {
-        ch.nativeSettled = payload.status !== 'error'
         ch.streamBuf = payload.text
         if (payload.status === 'stopped') {
-          // 网页侧自己停了（用户点了停止/平台中断）：不能当成失败去重试，
-          // 否则用户刚停，Lidow 立刻插一句「回复似乎中断了，请重新回答」。
-          // 只有 Lidow 主动停止（看门狗/停止按钮）才交给 loop 的停止逻辑。
-          const byLidow = ch.lidowStopped === true
+          // 网页侧主动停止不能触发自动重试；看门狗中止则由 loop 决定是否重试。
+          this.endReply(ch)
+          const result = ch.lidowStopped ? '' : new Error('用户在网页侧停止了生成')
           ch.lidowStopped = false
-          ch.lastActivityAt = Date.now()
-          ch.lastReplyEndAt = ch.lastActivityAt
-          if (!byLidow) {
-            for (const r of ch.replyResolvers) r(new Error('用户在网页侧停止了生成'))
-            ch.replyResolvers.clear()
-            ch.chunkResolvers.clear()
-            break
-          }
-          this.clearErrorGrace(ch)
-          for (const r of ch.chunkResolvers) r(payload.text, 0)
-          ch.chunkResolvers.clear()
-          for (const r of ch.replyResolvers) r('')
+          for (const r of ch.replyResolvers) r(result)
           ch.replyResolvers.clear()
+          ch.chunkResolvers.clear()
           break
         }
         if (payload.status === 'error') {
@@ -386,27 +462,18 @@ export class OverlayManager {
             this.armErrorGrace(ch, reason, payload.text)
             break
           }
-          this.clearErrorGrace(ch)
-          ch.lastActivityAt = Date.now()
-          ch.lastReplyEndAt = ch.lastActivityAt
+          this.endReply(ch)
           const detail = payload.reason ? `（${payload.reason}）` : ''
           const partial = payload.text ? `，已收到 ${payload.text.length} 字` : ''
           const err = new Error(`AI 回复中断${detail}${partial}`)
           for (const r of ch.replyResolvers) r(err)
           ch.replyResolvers.clear()
           ch.chunkResolvers.clear()
-          if (ch.domFallbackTimer) {
-            clearTimeout(ch.domFallbackTimer)
-            ch.domFallbackTimer = undefined
-          }
           break
         }
         // finished：以网络层文本为准结束本轮（覆盖 DOM 兜底）
-        this.clearErrorGrace(ch)
+        this.endReply(ch)
         ch.netText = payload.text
-        // 回复结束的权威时刻：下一次自动发送的间隔从这里开始算
-        ch.lastActivityAt = Date.now()
-        ch.lastReplyEndAt = ch.lastActivityAt
         // 服务端权威 token：accumulated 是会话累计，本轮消耗 = 本轮 − 上一轮
         if (typeof payload.tokens === 'number') {
           const delta = payload.tokens - (ch.lastAcc ?? 0)
@@ -415,10 +482,6 @@ export class OverlayManager {
             const sid = this.sessionOfWebContents(sender.id)
             if (sid) this.onTokenUsage?.(sid, delta)
           }
-        }
-        if (ch.domFallbackTimer) {
-          clearTimeout(ch.domFallbackTimer)
-          ch.domFallbackTimer = undefined
         }
         // 有等待方 → 交给 loop 的 collectReply；没有等待方 → 是用户在网页里
         // 自己发的消息，交给常驻回调接管（否则这条回复无人处理，AI 也就永远
@@ -451,16 +514,12 @@ export class OverlayManager {
           this.armErrorGrace(ch, payload.reason, payload.text)
           break
         }
-        this.clearErrorGrace(ch)
+        this.endReply(ch)
         const detail = payload.text ? `：${payload.text.slice(0, 200)}` : ''
         const err = new Error(`AI 请求失败（${payload.reason}）${detail}`)
         for (const r of ch.replyResolvers) r(err)
         ch.replyResolvers.clear()
         ch.chunkResolvers.clear()
-        if (ch.domFallbackTimer) {
-          clearTimeout(ch.domFallbackTimer)
-          ch.domFallbackTimer = undefined
-        }
         break
       }
       case 'float-menu-action': {
@@ -504,13 +563,15 @@ export class OverlayManager {
         break
       }
       case 'user-message': {
-        // 网页侧直发的用户消息：只记到当前绑定的会话，避免串台。
-        // 这是新一轮用户意图，解除“用户已停止”的压制。
+        // 网页直发是新的用户意图；上一轮兜底后仍未关闭的请求不能再抢答。
+        if (!payload.text.trim()) break
+        if (ch.lastResolvedText || ch.nativeSettled || ch.suppressed) {
+          this.nativeCaptures.get(sender.id)?.capture.discardPending()
+        }
+        this.beginReply(ch)
         ch.suppressed = false
-        ch.nativeSettled = false
-        ch.lastResolvedText = undefined
         const sessionId = this.sessionOfWebContents(sender.id)
-        if (sessionId && payload.text.trim()) this.onPageUserMessage?.(sessionId, payload.text)
+        if (sessionId) this.onPageUserMessage?.(sessionId, payload.text)
         break
       }
       case 'page-snapshot': {
@@ -625,7 +686,10 @@ export class OverlayManager {
     // 换绑时不解除旧会话（此前 renderer 只调 bindSession），sessionOfWebContents
     // 会一直返回最早绑定的会话 —— 导航 URL、思考流、网页输入框回复全部归错会话。
     const previousWc = this.bindings.get(sessionId)
-    if (previousWc !== undefined && previousWc !== webContentsId) this.stopNativeCapture(previousWc)
+    if (previousWc !== undefined && previousWc !== webContentsId) {
+      this.stopNativeCapture(previousWc)
+      this.resetChannel(this.channels.get(previousWc), '会话已切换')
+    }
     for (const [sid, wcId] of this.bindings) {
       if (wcId === webContentsId && sid !== sessionId) {
         this.bindings.delete(sid)
@@ -634,6 +698,8 @@ export class OverlayManager {
     }
     const same = this.bindings.get(sessionId) === webContentsId
     this.bindings.set(sessionId, webContentsId)
+    // 换绑/首次绑定：旧等待与旧回复不能归到新会话。同一绑定重入不打断本轮。
+    if (!same) this.resetChannel(this.channels.get(webContentsId), '会话已切换')
     // 绑定值没变时降低日志噪音（死循环场景每秒会打几十条）
     if (!same) Logger.info('overlay', `绑定会话 ${sessionId} → webContents ${webContentsId}`)
   }
@@ -645,6 +711,7 @@ export class OverlayManager {
     if (wcId !== undefined) {
       this.captureConfigs.delete(wcId)
       this.stopNativeCapture(wcId)
+      this.resetChannel(this.channels.get(wcId), '会话已解绑')
     }
   }
 
@@ -724,27 +791,35 @@ export class OverlayManager {
     const ch = await this.waitForChannel(sessionId)
     if (!ch) throw new Error('网页未连接（平台页面未加载完成，请稍后重试）')
     const wcId = ch.webContentsId
+    const controller = new AbortController()
+    const pending = (ch.pendingSends ??= new Set<AbortController>())
+    pending.add(controller)
+    const bindingChanged = (): boolean => this.bindings.get(sessionId) !== wcId
+    const check = (): void => {
+      if (bindingChanged()) throw new Error('会话已切换，已取消排队消息')
+      if (controller.signal.aborted) throw this.abortReason(controller.signal)
+    }
     const run = async (): Promise<void> => {
       // 排队期间可能已经切换会话/页面：绝不能把旧消息打进新对话
-      if (this.bindings.get(sessionId) !== wcId) throw new Error('会话已切换，已取消排队消息')
+      check()
       const interval = Math.max(0, Math.min(60_000, Number(this.sendIntervalProvider()) || 0))
       const wait = (this.lastSendAt.get(wcId) ?? 0) + interval - Date.now()
-      if (wait > 0) await new Promise((r) => setTimeout(r, wait))
-      if (this.bindings.get(sessionId) !== wcId) throw new Error('会话已切换，已取消排队消息')
+      if (wait > 0) await this.delay(wait, controller.signal)
+      check()
       // 网络层还在出字/思考时不要发：重试提示会被平台排成“中途插话”
-      await this.waitForPageQuiet(ch, quietWindow(interval))
-      if (this.bindings.get(sessionId) !== wcId) throw new Error('会话已切换，已取消排队消息')
+      await this.waitForPageQuiet(ch, quietWindow(interval), 20_000, controller.signal)
+      check()
       // 设置里的间隔是“上一条回复结束后等多久”：基准必须是回复结束时刻，
       // 不能用最后一个流式分片（平台收尾/工具执行会让它早于真正结束）。
       const replyEnd = Math.max(ch.lastReplyEndAt ?? 0, ch.lastActivityAt ?? 0)
       const remain = remainingSendDelay(replyEnd, interval)
       if (remain > 0) {
         Logger.info('overlay', `发送间隔：等待 ${remain}ms（设置 ${interval}ms）`)
-        await new Promise((r) => setTimeout(r, remain))
+        await this.delay(remain, controller.signal)
       }
-      if (this.bindings.get(sessionId) !== wcId) throw new Error('会话已切换，已取消排队消息')
+      check()
       this.lastSendAt.set(wcId, Date.now())
-      await this.sendNow(ch, text)
+      await this.sendNow(ch, text, controller.signal)
     }
     const prev = this.sendChains.get(wcId) ?? Promise.resolve()
     const next = prev.catch(() => undefined).then(run)
@@ -752,22 +827,30 @@ export class OverlayManager {
     try {
       await next
     } finally {
+      pending.delete(controller)
+      if (pending.size === 0 && ch.pendingSends === pending) ch.pendingSends = undefined
       if (this.sendChains.get(wcId) === next) this.sendChains.delete(wcId)
     }
   }
 
   /** 等网页流真正静下来再发送（最多 20 秒），避免在生成中途插话 */
-  private async waitForPageQuiet(ch: Channel, quietMs = 1500, maxMs = 20_000): Promise<void> {
+  private async waitForPageQuiet(
+    ch: Channel,
+    quietMs = 1500,
+    maxMs = 20_000,
+    signal?: AbortSignal
+  ): Promise<void> {
     const deadline = Date.now() + maxMs
     for (;;) {
+      if (signal?.aborted) throw this.abortReason(signal)
       const idleFor = Date.now() - (ch.lastActivityAt ?? 0)
       if (!ch.lastActivityAt || idleFor >= quietMs) return
       if (Date.now() >= deadline) throw new Error('页面仍在生成回复，已暂缓发送')
-      await new Promise((r) => setTimeout(r, Math.min(300, quietMs - idleFor)))
+      await this.delay(Math.min(300, quietMs - idleFor), signal)
     }
   }
 
-  private async sendNow(ch: Channel, text: string): Promise<void> {
+  private async sendNow(ch: Channel, text: string, signal?: AbortSignal): Promise<void> {
     const target = this.targetOf(ch)
     if (!target) throw new Error('webview 已销毁')
     this.startTs.delete(ch.webContentsId)
@@ -785,10 +868,13 @@ export class OverlayManager {
     // send-result 永远回不来（之前只能干等 20 秒超时再重试）。这里等加载完成，
     // 并在发送期间监听主框架跳转：一旦跳转立即失败，让 loop 快速重试。
     for (let i = 0; i < 40 && !target.isDestroyed() && target.isLoading(); i++) {
-      await new Promise((r) => setTimeout(r, 150))
+      if (signal?.aborted) throw this.abortReason(signal)
+      await this.delay(150, signal)
     }
+    if (signal?.aborted) throw this.abortReason(signal)
     if (target.isDestroyed()) throw new Error('webview 已销毁')
     if (target.isLoading()) throw new Error('页面仍在加载，请稍后重试')
+    if (signal?.aborted) throw this.abortReason(signal)
     const sendP = new Promise<void>((resolve, reject) => {
       let cleanup = (): void => undefined
       const timer = setTimeout(() => {
@@ -800,6 +886,10 @@ export class OverlayManager {
         cleanup()
         reject(new Error('页面正在跳转，发送已取消'))
       }
+      const onAbort = (): void => {
+        cleanup()
+        reject(this.abortReason(signal!))
+      }
       const onSend = (ok: boolean, err?: string): void => {
         cleanup()
         if (ok) resolve()
@@ -808,10 +898,12 @@ export class OverlayManager {
       cleanup = (): void => {
         clearTimeout(timer)
         target.removeListener('did-start-navigation', onNav)
+        signal?.removeEventListener('abort', onAbort)
         ch.sendResolvers.delete(onSend)
       }
       ch.sendResolvers.add(onSend)
       target.on('did-start-navigation', onNav)
+      signal?.addEventListener('abort', onAbort, { once: true })
     })
     target.send('lidow:overlay-cmd', { kind: 'send', text } satisfies OverlayCommand)
     return sendP
@@ -836,7 +928,10 @@ export class OverlayManager {
     this.captureConfigs.set(wcId, { sessionId, providerId })
     if (!this.captureLifecycle.has(wcId)) {
       const onNavigation = (details: Electron.Event<Electron.WebContentsDidStartNavigationEventParams>): void => {
-        if (details.isMainFrame && !details.isSameDocument) this.stopNativeCapture(wcId)
+        if (!details.isMainFrame || details.isSameDocument) return
+        this.stopNativeCapture(wcId)
+        // 整页导航后旧的 DOM 兜底、等待方与发送都不再属于新页面。
+        this.resetChannel(this.channels.get(wcId), '页面已导航，已取消当前回复')
       }
       const onReady = (): void => {
         const config = this.captureConfigs.get(wcId)
@@ -862,13 +957,8 @@ export class OverlayManager {
       if (!current()) return
       if (captureState === 'active' && !generating) {
         const ch = this.channelFor(target)
-        ch.nativeSettled = false
-        ch.lastResolvedText = undefined
-        ch.netText = undefined
-        ch.netError = undefined
-        ch.thinkBuf = undefined
+        this.beginReply(ch)
         ch.lastActivityAt = Date.now()
-        this.clearErrorGrace(ch)
       }
       generating = captureState === 'active'
       target.send('lidow:overlay-cmd', {
@@ -950,15 +1040,19 @@ export class OverlayManager {
     onChunk: (partial: string, tps: number) => void
   ): Promise<string> {
     // 首次发送时 webview 可能还在 attach：等待通道就绪而不是立即失败
-    const ch = await this.waitForChannel(sessionId)
+    const ch = this.channelOfSession(sessionId) ?? await this.waitForChannel(sessionId)
     if (!ch) return Promise.reject(new Error('网页未连接（平台页面未加载完成，请稍后重试）'))
     if (ch.replyResolvers.size > 0) return Promise.reject(new Error('已有等待中的回复请求'))
+    // 上一轮 DOM 已交付，未结束的原生请求不能占用本次等待。
+    if (ch.nativeSettled || ch.lastResolvedText) this.nativeCaptures.get(ch.webContentsId)?.capture.discardPending()
+    this.clearErrorGrace(ch)
 
     return new Promise<string>((resolve, reject) => {
       const timer = setTimeout(() => {
-        ch.chunkResolvers.delete(onChunk)
+        this.endReply(ch)
+        this.nativeCaptures.get(ch.webContentsId)?.capture.discardPending()
         ch.replyResolvers.delete(wrapped)
-        reject(new Error('等待回复超时（页面可能未发送或流未结束）'))
+        wrapped(new Error('等待回复超时（页面可能未发送或流未结束）'))
       }, REPLY_TIMEOUT_MS)
 
       const wrapped = (text: string | Error): void => {
@@ -995,7 +1089,12 @@ export class OverlayManager {
    */
   suppressPage(sessionId: string): void {
     const ch = this.channelOfSession(sessionId)
-    if (ch) ch.suppressed = true
+    if (!ch) return
+    ch.suppressed = true
+    this.clearDomFallback(ch)
+    this.clearErrorGrace(ch)
+    this.cancelSends(ch, '用户中止了生成')
+    this.nativeCaptures.get(ch.webContentsId)?.capture.discardPending()
   }
 
   /**
@@ -1005,15 +1104,10 @@ export class OverlayManager {
   finishReply(sessionId: string, text: string): boolean {
     const ch = this.channelOfSession(sessionId)
     if (!ch || ch.replyResolvers.size === 0) return false
-    this.clearErrorGrace(ch)
-    if (ch.domFallbackTimer) {
-      clearTimeout(ch.domFallbackTimer)
-      ch.domFallbackTimer = undefined
-    }
+    this.endReply(ch)
     ch.streamBuf = text
-    ch.netText = text
-    ch.lastActivityAt = Date.now()
-    ch.lastReplyEndAt = ch.lastActivityAt
+    ch.lastResolvedText = text
+    this.nativeCaptures.get(ch.webContentsId)?.capture.discardPending()
     for (const r of ch.replyResolvers) r(text)
     ch.replyResolvers.clear()
     ch.chunkResolvers.clear()
@@ -1047,12 +1141,11 @@ export class OverlayManager {
    */
   abandonReply(sessionId: string): void {
     const ch = this.channelOfSession(sessionId)
-    if (!ch) return
-    this.clearErrorGrace(ch)
-    if (ch.domFallbackTimer) {
-      clearTimeout(ch.domFallbackTimer)
-      ch.domFallbackTimer = undefined
-    }
+    if (!ch || !ch.replyResolvers.size) return
+    // loop 在成功收尾后也调用此方法，只处理尚未完成的等待。
+    this.endReply(ch)
+    this.nativeCaptures.get(ch.webContentsId)?.capture.discardPending()
+    for (const r of ch.replyResolvers) r(new Error('本轮回复已放弃'))
     ch.replyResolvers.clear()
     ch.chunkResolvers.clear()
   }
@@ -1082,16 +1175,13 @@ export class OverlayManager {
       const pending = ch.pendingError
       ch.pendingError = undefined
       if (!pending || ch.replyResolvers.size === 0) return
-      const got = ch.netText?.length ? ch.netText : ch.streamBuf
+      this.endReply(ch)
+      const got = ch.streamBuf || pending.text
       const partial = got ? `，已收到 ${got.length} 字` : ''
       const err = new Error(`AI 回复中断（${pending.reason}）${partial}`)
       for (const r of ch.replyResolvers) r(err)
       ch.replyResolvers.clear()
       ch.chunkResolvers.clear()
-      if (ch.domFallbackTimer) {
-        clearTimeout(ch.domFallbackTimer)
-        ch.domFallbackTimer = undefined
-      }
     }, ERROR_GRACE_MS)
     ch.errorGraceTimer.unref?.()
   }
@@ -1116,12 +1206,11 @@ export class OverlayManager {
     const ch = this.channels.get(webContentsId)
     if (ch) {
       this.clearErrorGrace(ch)
-      if (ch.domFallbackTimer) clearTimeout(ch.domFallbackTimer)
+      this.clearDomFallback(ch)
+      this.cancelSends(ch, 'webview 已关闭')
       for (const r of ch.replyResolvers) r('')
       ch.replyResolvers.clear()
       ch.chunkResolvers.clear()
-      for (const r of ch.sendResolvers) r(false, 'webview 已关闭')
-      ch.sendResolvers.clear()
     }
     this.channels.delete(webContentsId)
     this.startTs.delete(webContentsId)

@@ -36,6 +36,7 @@ import type {
   SkillDraft,
   StopLevel
 } from '@shared/types'
+import type { SessionIndexEntry } from '@main/session/store'
 
 /**
  * 数值设置兜底：输入框被清空会提交 0/NaN，直接持久化会让看门狗变成
@@ -472,6 +473,12 @@ export function registerHandlers(
     return ctx.sessionStoreOf(id).list(providerId ? String(providerId) : undefined)
   })
   R('getSession', (sessionId: string) => ctx.sessionOf(String(sessionId)))
+  // 网页仍承载或执行中的任务不能回收，否则下一条回复没有落点。
+  const protectSessions = (keep?: string) => (id: string): boolean =>
+    id === keep ||
+    id === ctx.lastSessionId ||
+    ctx.loop.isRunning(id) ||
+    ctx.overlay.wcIdOfSession(id) !== undefined
   R('createSession', (...args: unknown[]) => {
     const [projectId, providerId, parentSessionId, accountId] = args as [
       string,
@@ -482,46 +489,26 @@ export function registerHandlers(
     if (!ctx.projectAvailable(String(projectId)))
       throw new Error('项目目录不存在，请到「工作区」重新选择目录')
     const store = ctx.sessionStoreOf(String(projectId))
-    // 新建前回收同平台的历史空会话（0 轮次）：点一次平台建一次会话，
-    // 用户没发消息就切走的话，列表会被「新会话」堆满（实测堆过 11 个）
-    if (!parentSessionId) {
-      for (const m of store.list()) {
-        if (m.providerId !== String(providerId)) continue
-        if (m.id === ctx.lastSessionId) continue
-        // 正在被网页承载 / 正在执行的会话不能删：删了之后回复会落进不存在的会话
-        if (ctx.overlay.wcIdOfSession(m.id) !== undefined) continue
-        if (ctx.loop.runningSessionIds().includes(m.id)) continue
-        const s = store.get(m.id)
-        // 只看 turns 会误删「只在网页里聊过」的会话（没有本地轮次但有 providerUrl）
-        if (s && s.turns.length === 0 && !s.providerUrl && !s.systemPromptSent) store.delete(m.id)
-      }
-    }
+    // 回收与新建共用一次索引写入，不让大量空壳拖慢新建。
     return store.create(
       String(projectId),
       String(providerId),
       parentSessionId,
-      accountId ? String(accountId) : undefined
+      accountId ? String(accountId) : undefined,
+      protectSessions()
     )
   })
   /** 清理空会话（0 轮次）：新建后从未发送的会话会无限堆积 */
-  R('cleanupEmptySessions', (projectId: string, keepSessionId?: string) => {
+  R('cleanupEmptySessions', async (projectId: string, keepSessionId?: string) => {
     const pid = String(projectId)
     if (!ctx.projectAvailable(pid)) return 0
     const store = ctx.sessionStoreOf(pid)
-    let removed = 0
-    for (const m of store.list()) {
-      if (m.id === keepSessionId) continue
-      // 正在被网页承载 / 正在执行的会话不能删：删了之后回复会落进不存在的会话
-      if (ctx.overlay.wcIdOfSession(m.id) !== undefined) continue
-      if (ctx.loop.runningSessionIds().includes(m.id)) continue
-      const s = store.get(m.id)
-      if (s && s.turns.length === 0 && !s.providerUrl && !s.systemPromptSent) {
-        ctx.overlay.unbindSession(m.id)
-        store.delete(m.id)
-        removed++
-      }
+    const isCurrent = (): boolean => ctx.projectAvailable(pid) && ctx.sessionStoreOf(pid) === store
+    const removed = await store.cleanupEmptyBatched(protectSessions(keepSessionId), isCurrent)
+    for (const id of removed) {
+      if (ctx.overlay.wcIdOfSession(id) === undefined) ctx.overlay.unbindSession(id)
     }
-    return removed
+    return removed.length
   })
   R('deleteSession', async (sessionId: string, deleteWebChat?: boolean) => {
     const sid = String(sessionId)
@@ -574,11 +561,7 @@ export function registerHandlers(
       // 广播给所有窗口：即使删除动作来自 IPC/其它窗口，纯净模式列表也要同步消失
       ctx.emit({ type: 'session-deleted', sessionId: sid, title: session?.title ?? '' })
       // 已没有“带轮次”的会话 → 项目回到未初始化，网页需要重新出现初始化入口
-      const stillInitialized = store.list().some((m) => {
-        const s = store.get(m.id)
-        return Boolean(s && (s.turns.length > 0 || s.providerUrl || s.systemPromptSent))
-      })
-      if (!stillInitialized) ctx.resetProjectInitialization(project, wcId)
+      if (!store.hasConversation()) ctx.resetProjectInitialization(project, wcId)
     }
     // 离开被删除的对话：否则网页仍停留在已删除会话，甚至继续接管后续消息。
     // 延迟一点，让 reset-first-run 的 localStorage 清理先落盘（页面随后可能 SPA 跳转）。
@@ -600,9 +583,12 @@ export function registerHandlers(
     if (wcId !== undefined) ctx.syncProjectFoldersToWebview(wcId)
   })
   R('startProjectSession', (sessionId: string) => ctx.startProjectSession(String(sessionId)))
-  R('compactSession', (sessionId: string) => {
-    ctx.loop.compactNow(String(sessionId))
-    return ctx.sessionOf(String(sessionId))
+  R('compactSession', async (sessionId: string) => {
+    const sid = String(sessionId)
+    await ctx.loop.compactNow(sid)
+    const session = ctx.sessionOf(sid)
+    if (!session) throw new Error(`会话不存在: ${sid}`)
+    return session
   })
 
   // ---------- Agent 循环 ----------
@@ -1067,9 +1053,27 @@ export function registerHandlers(
     const sid = String(sessionId)
     const wcId = Number(webContentsId)
     const prev = ctx.overlay.sessionOfWebContents(wcId)
+    const prevMeta = prev && prev !== sid ? ctx.sessionMeta(prev) : null
+    const nextMeta = ctx.sessionMeta(sid)
+    // 切项目后渲染层的旧绑定可能迟到：不能停掉新项目的任务，也不能把它的会话换走
+    if (
+      prev &&
+      prev !== sid &&
+      prevMeta &&
+      nextMeta &&
+      prevMeta.projectId === ctx.activeProjectId() &&
+      nextMeta.projectId !== prevMeta.projectId
+    ) {
+      Logger.info(
+        'session',
+        `忽略过期的会话绑定 ${sid.slice(-6)}（webview 属于项目 ${prevMeta.projectId}）`
+      )
+      return
+    }
     // 单个 webview 只能承载一个会话：换绑会把原会话正在跑的任务踢下车，
     // 明确提示而不是让用户以为任务还在后台继续
-    if (prev && prev !== sid && ctx.loop.isRunning(prev)) {
+    const prevWasRunning = Boolean(prev && prev !== sid && ctx.loop.isRunning(prev))
+    if (prev && prev !== sid && prevWasRunning) {
       // 一个 webview 只能承载一个会话：换绑后旧任务已无发送通道，必须停掉
       ctx.loop.stop(prev, 'all')
       ctx.emit({
@@ -1081,20 +1085,21 @@ export function registerHandlers(
     }
     // 换绑时清理被抛弃的空会话（0 轮次）：否则每点一次「新建任务」又切走，
     // 侧栏就多一个空壳会话，看起来像多了几个对话窗口。
-    if (prev && prev !== sid && !ctx.loop.isRunning(prev)) {
-      const prevSession = ctx.sessionOf(prev)
-      // 有网页对话地址或已发过提示词的空会话不是“空壳”，不能当垃圾清理
-      if (
-        prevSession &&
-        prevSession.turns.length === 0 &&
-        !prevSession.providerUrl &&
-        !prevSession.systemPromptSent
-      ) {
-        const prevProject = findProjectOfSession(ctx, prev)
-        if (prevProject) ctx.sessionStoreOf(prevProject).delete(prev)
-        ctx.overlay.unbindSession(prev)
-        ctx.emit({ type: 'session-updated', sessionId: prev })
-      }
+    // 刚停掉任务的会话保留（有任务痕迹，不能当作空壳）；索引确认后再核对正文。
+    if (
+      prev &&
+      prev !== sid &&
+      prev !== ctx.lastSessionId &&
+      !prevWasRunning &&
+      !ctx.loop.isRunning(prev) &&
+      prevMeta &&
+      nextMeta &&
+      prevMeta.projectId === nextMeta.projectId &&
+      isAbandonedShell(ctx, prevMeta, prev)
+    ) {
+      ctx.sessionStoreOf(prevMeta.projectId).delete(prev)
+      ctx.overlay.unbindSession(prev)
+      ctx.emit({ type: 'session-updated', sessionId: prev })
     }
     ctx.overlay.bindSession(sid, wcId)
     const boundSession = ctx.sessionOf(sid)
@@ -1300,12 +1305,33 @@ function parseCookieInput(raw: string): CookieInput[] {
 }
 
 function findProjectOfSession(ctx: AppContext, sessionId: string): string | null {
-  for (const p of ctx.projects) {
-    try {
-      if (ctx.sessionStoreOf(p.id).get(sessionId)) return p.id
-    } catch {
-      /* 项目目录不存在：跳过 */
-    }
+  // 索引级定位并核对文件归属：删除/重命名/同步标题无需读入长会话正文，
+  // 也不会被别的项目里同名残留索引带错目录。
+  return ctx.sessionMeta(sessionId)?.projectId ?? null
+}
+
+/**
+ * 换绑时可回收的空壳：索引先确认无内容，再核对正文本身。
+ * 手动命名、已压缩、有网页对话、已发过提示词或已归档的会话一律保留。
+ */
+function isAbandonedShell(ctx: AppContext, meta: SessionIndexEntry, sessionId: string): boolean {
+  if (
+    meta.archived ||
+    meta.titleLocked ||
+    meta.compactedTurns ||
+    meta.turnCount ||
+    meta.providerUrl ||
+    meta.systemPromptSent
+  ) {
+    return false
   }
-  return null
+  const session = ctx.sessionStoreOf(meta.projectId).get(sessionId)
+  return Boolean(
+    session &&
+      session.turns.length === 0 &&
+      !session.providerUrl &&
+      !session.systemPromptSent &&
+      !session.titleLocked &&
+      !session.compactedTurns
+  )
 }

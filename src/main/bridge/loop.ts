@@ -1,4 +1,5 @@
 import type { AppSettings, ChatAttachment, ChatTurn, Session, StopLevel, ToolCall, ToolResult } from '@shared/types'
+import { isDeepStrictEqual } from 'node:util'
 import { nanoid } from 'nanoid'
 import type { ToolRegistry } from '@main/tools/registry'
 import { str, type ToolContext } from '@main/tools/types'
@@ -245,6 +246,12 @@ export class AgentLoop {
       return
     }
     r.stopped.add(level)
+    // 异步等待返回后各阶段只检查自己的停止标志；全部停止必须同时覆盖三层。
+    if (level === 'all') {
+      r.stopped.add('generate')
+      r.stopped.add('tool')
+      r.stopped.add('auto-loop')
+    }
     Logger.info('loop', `停止请求 session=${sessionId} level=${level}`)
     // 只有确实在等回复时才 force：工具执行期间页面是空闲的，
     // 那个共用按钮此刻是「发送」，不能点（会把网页草稿发出去）。
@@ -257,7 +264,7 @@ export class AgentLoop {
 
   /** 会话可能因自动续接而换 id：把 running 表中的键迁移到新会话 */
   private rekeyRunning(state: RunningLoop, from: string, to: string): void {
-    if (from === to) return
+    if (from === to || this.running.get(to) === state) return
     if (this.running.get(from) === state) this.running.delete(from)
     // 网页侧的最终回答可能按旧会话 id 缓存：迁移到续接后的新会话，
     // 否则 run() 收尾只查新 id，旧缓存永远留到下一次运行
@@ -388,7 +395,7 @@ export class AgentLoop {
       }
       // 任务收尾才是自动压缩的正确时机：此刻没有在途的发送/等待，
       // 且上一任务留下的长转录正是需要摘要的对象
-      this.maybeCompact(state.sessionId)
+      if (!state.stopped.has('all')) this.maybeCompact(state.sessionId)
     }
   }
 
@@ -595,7 +602,7 @@ export class AgentLoop {
         this.pendingExternal.delete(state.sessionId)
         this.syncExternalReply(state.sessionId, pending)
       }
-      this.maybeCompact(state.sessionId)
+      if (!state.stopped.has('all')) this.maybeCompact(state.sessionId)
     }
   }
 
@@ -1132,8 +1139,8 @@ export class AgentLoop {
     opts: { retries?: number; noContinue?: boolean; retryPrompt?: string } = {}
   ): Promise<{ text: string; sessionId: string }> {
     const { watchdog: wdCfg, retry: retryCfg } = this.deps.settings()
-    // 停止标志按「调用时的 running 键」检查：续接会把键迁到新会话，
-    // 迁移由调用方（toolLoop）负责，这里用固定的 state 引用判断用户是否喊停
+    // 停止标志用固定 state 引用判断：续接会迁移 running 键但保留同一 state，
+    // 新/旧会话 id 下的停止都能在这里看到
     const runState = this.running.get(sessionId)
     // 上下文耗尽续接会把整个批次挪到新会话，所以 sid 需要可变
     let sid = sessionId
@@ -1258,6 +1265,7 @@ export class AgentLoop {
     /** 催继续提示已发出：收到新内容/本轮结束时清掉 */
     let nudgeActive = false
     const runState = this.running.get(sessionId)
+    const isStopped = (): boolean => runState?.stopped.has('generate') === true
     if (runState) runState.awaitingReply = true
 
     // 流式上报节流：net hook 每 80ms 一条全量文本。渲染层现在按 markdown 块增量更新，
@@ -1267,6 +1275,7 @@ export class AgentLoop {
     let latestTps = 0
     const flushChunk = (): void => {
       pendingFlush = null
+      if (settled || isStopped()) return
       this.deps.emit({
         type: 'turn-chunk',
         sessionId,
@@ -1289,7 +1298,8 @@ export class AgentLoop {
       if (this.compacting.has(sessionId)) return
       if (idleTimer) clearTimeout(idleTimer)
       idleTimer = setTimeout(() => {
-        if (settled) return
+        // 发送确认还未返回时，停止已经取消了回复，但计时器仍可能触发。
+        if (settled || isStopped()) return
         // 页面已经静默、但正文其实已经生成：按当前正文收尾。
         // 继续发“请继续”会在网页里留下一条像用户亲手发的消息，还会触发新回复。
         if (latestPartial.trim().length >= 20 && this.deps.finishReply?.(sessionId, latestPartial)) {
@@ -1346,8 +1356,6 @@ export class AgentLoop {
     // 先等上一轮真正停下来，再注册等待器：否则上一轮的 stream-end 会把
     // 本次等待误判为“已回复”，重试提示也可能被插进正在生成的回复里。
     await this.deps.waitPageIdle?.(sessionId)
-    const isStopped = (): boolean =>
-      this.running.get(sessionId)?.stopped.has('generate') === true
     if (isStopped()) throw new Error('用户中止了生成')
 
     const chunkPromise = this.deps.awaitReply(sessionId, (partial, tps) => {
@@ -1471,6 +1479,10 @@ export class AgentLoop {
 
       // 切网页载体到新会话；之后由调用方把摘要作为 prompt 发送
       await this.deps.rebindToSession(next.id, session.id)
+      // 在通知界面切换前迁移 running/pendingExternal：界面切到新会话后，
+      // 用户点停止时 stop(newId) 必须能找到任务并立即中止等待。
+      const running = this.running.get(sessionId)
+      if (running) this.rekeyRunning(running, sessionId, next.id)
       // 渲染层需要把当前标签/活动会话迁到新会话，否则后续落盘都在新会话、
       // 用户眼前还停在旧会话，也看不到续接后的回复
       this.deps.emit({ type: 'session-switched', fromSessionId: sessionId, sessionId: next.id })
@@ -1660,24 +1672,31 @@ export class AgentLoop {
     }
     if (!summary) summary = this.buildFallbackSummary(oldTurns)
 
-    this.deps.store.update(sessionId, (s) => ({
-      ...s,
-      compactedTurns: s.compactedTurns + oldTurns.length,
-      turns: [
-        {
-          id: `turn_${nanoid(8)}`,
-          role: 'system',
-          text:
-            `[Lidow 上下文压缩] 此前 ${oldTurns.length} 轮已压缩为下面的摘要。` +
-            `摘要可能丢失细节，涉及结论时请读文件核实。
-
-${summary}`,
-          ts: Date.now(),
-          status: 'done'
-        },
-        ...s.turns.slice(-keep)
-      ]
-    }))
+    const summaryTurn: ChatTurn = {
+      id: `turn_${nanoid(8)}`,
+      role: 'system',
+      text:
+        `[Lidow 上下文压缩] 此前 ${oldTurns.length} 轮已压缩为下面的摘要。` +
+        `摘要可能丢失细节，涉及结论时请读文件核实。\n\n${summary}`,
+      ts: Date.now(),
+      status: 'done'
+    }
+    const stalePrefix = new Error('待压缩的历史消息已变更，已跳过本次压缩')
+    try {
+      this.deps.store.update(sessionId, (s) => {
+        // 原样返回也会写盘；前缀已变则取消更新，否则保留等待期间追加或修订的全部后缀。
+        if (!isDeepStrictEqual(s.turns.slice(0, oldTurns.length), oldTurns)) throw stalePrefix
+        return {
+          ...s,
+          compactedTurns: s.compactedTurns + oldTurns.length,
+          turns: [summaryTurn, ...s.turns.slice(oldTurns.length)]
+        }
+      })
+    } catch (err) {
+      if (err !== stalePrefix) throw err
+      this.deps.emit({ type: 'notice', sessionId, level: 'info', message: stalePrefix.message })
+      return
+    }
     Logger.info(
       'loop',
       `已压缩会话 ${sessionId}：折叠 ${oldTurns.length} 轮（摘要 ${summary.length} 字）`

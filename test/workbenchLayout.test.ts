@@ -148,6 +148,85 @@ describe('共享侧栏的 Web 功能边界', () => {
   })
 })
 
+describe('工作台顶栏「全部停止」', () => {
+  const invoke = vi.fn()
+  const current = {
+    id: 'current',
+    projectId: 'workspace',
+    title: '当前会话',
+    providerId: 'test',
+    createdAt: 1,
+    updatedAt: 1,
+    compactedTurns: 0,
+    turns: []
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers()
+    vi.stubGlobal('lidow', { invoke: invoke.mockReset().mockResolvedValue(undefined) })
+    useStore.setState({ activeSession: current })
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  function stopButton(): HTMLButtonElement | null {
+    return (
+      [...container.querySelectorAll<HTMLButtonElement>('header button')].find(
+        (button) => button.textContent?.trim() === '全部停止'
+      ) ?? null
+    )
+  }
+
+  it.each([current, null])('仅后台运行时不受当前选择限制（选中=%o）', async (activeSession) => {
+    useStore.setState({ activeSession, runningSessionIds: ['background'] })
+    await renderShell()
+    await click(stopButton())
+    expect(invoke.mock.calls).toEqual([['stop', ['', 'all']]])
+  })
+
+  it('当前和后台都在运行时只发一次全局停止，并立即解除当前首包等待', async () => {
+    useStore.setState({
+      runningSessionIds: ['current', 'background'],
+      pendingReplySessionId: 'current',
+      pendingSince: 1
+    })
+    await renderShell()
+    await click(stopButton())
+    expect(invoke.mock.calls).toEqual([['stop', ['', 'all']]])
+    expect(useStore.getState()).toMatchObject({ pendingReplySessionId: '', pendingSince: 0 })
+  })
+
+  it('只有网页流、没有运行循环时也退出生成状态，合并窗口里的旧片段不能恢复按钮', async () => {
+    useStore.setState({ streamingText: '正文', streamingTps: 9, thinkingText: '思考' })
+    const { handleEvent } = useStore.getState()
+    handleEvent({ type: 'turn-chunk', sessionId: 'current', turnId: 'reply', text: '未刷新正文' })
+    handleEvent({ type: 'think-chunk', sessionId: 'current', think: '未刷新思考' })
+    await renderShell()
+    await click(stopButton())
+    expect(invoke.mock.calls).toEqual([['stop', ['', 'all']]])
+    expect(stopButton()).toBeNull()
+    await act(async () => vi.advanceTimersByTimeAsync(1000))
+    expect(useStore.getState()).toMatchObject({
+      streamingText: '',
+      streamingTps: 0,
+      thinkingText: ''
+    })
+    expect(stopButton()).toBeNull()
+  })
+
+  it('全局停止失败时显示原因，后台任务仍可重试停止', async () => {
+    useStore.setState({ runningSessionIds: ['background'] })
+    invoke.mockRejectedValueOnce(new Error('模拟 IPC 中断'))
+    await renderShell()
+    await click(stopButton())
+    expect(container.querySelector('[aria-live="polite"]')?.textContent).toContain('模拟 IPC 中断')
+    expect(stopButton()).not.toBeNull()
+    expect(invoke.mock.calls).toEqual([['stop', ['', 'all']]])
+  })
+})
+
 describe('统一桌面工作台', () => {
   it('网页、纯净和管理视图使用同一个侧栏，平台网页只挂载一次', async () => {
     await renderShell()

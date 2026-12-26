@@ -11,7 +11,62 @@ export interface ParsedReply {
   native?: boolean
 }
 
-const FENCE_RE = /```([^\n]*)\n([\s\S]*?)```/g
+type ProtocolFence = { kind: 'declared' | 'json'; text: string; body: string }
+type ReplyPart = { kind: 'prose' | 'code'; text: string } | ProtocolFence
+
+/** 只在原文上划分围栏；即使随后移除了坏块，前后两段也不能拼成新的标签。 */
+function replyParts(text: string): ReplyPart[] {
+  const parts: ReplyPart[] = []
+  let from = 0
+  let open: { marker: string; info: string; body: number; quoted: boolean; limit: number } | undefined
+  // 与渲染端一样，长围栏中的短围栏不会闭合外层；兼容旧的行内 ```lidow。
+  const lines = /^((?: {0,3}>)*)( {0,3})(`{3,}|~{3,})([^\r\n]*)|(?<!`)(```)([ \t]*(?:lidow|tool)(?=\s|复制下载|\{|$)[^\r\n]*)/gim
+  for (const m of text.matchAll(lines)) {
+    const quoted = !!m[1]
+    const marker = (m[3] ?? m[5])!
+    const info = (m[4] ?? m[6] ?? '').trim()
+    const end = m.index + m[0].length
+    if (open && m.index >= open.limit) {
+      parts.push({ kind: 'code', text: text.slice(from, open.limit) })
+      from = open.limit
+      open = undefined
+    }
+    if (!open) {
+      if (marker[0] === '`' && info.includes('`')) continue
+      if (from < m.index) parts.push({ kind: 'prose', text: text.slice(from, m.index) })
+      from = m.index
+      let body = end + (text[end] === '\r' ? 1 : 0)
+      if (text[body] === '\n') body++
+      const outside = /^(?! {0,3}>|\r?$)/gm
+      outside.lastIndex = body
+      const limit = quoted ? outside.exec(text)?.index ?? text.length : text.length
+      open = { marker, info, body, quoted, limit }
+      continue
+    }
+    if (info || !marker.startsWith(open.marker) || quoted !== open.quoted) continue
+    const block = text.slice(from, end)
+    const body = text.slice(open.body, m.index)
+    // 只有原本支持的三反引号协议可产生调用；引用、长围栏、波浪线都仅用于保护示例。
+    const eligible = !quoted && open.marker === '```' && !body.includes('```')
+    if (eligible && /^(?:lidow|tool)(?:\s|复制下载|\{|$)/i.test(open.info)) {
+      parts.push({ kind: 'declared', text: block, body })
+    } else if (eligible && /^(?:json)?(?:复制下载)?$/i.test(open.info) && /"tool"\s*:/.test(body)) {
+      // 只剥离已知的 DOM 前缀，不能从任意示例中截取一段 JSON。
+      const raw = body.replace(/^\s*(?:\w*复制下载)\s*/, '')
+      parts.push({ kind: 'json', text: block, body: raw })
+    } else {
+      parts.push({ kind: 'code', text: block })
+    }
+    from = end
+    open = undefined
+  }
+  if (open) {
+    parts.push({ kind: 'code', text: text.slice(from, open.limit) })
+    from = open.limit
+  }
+  if (from < text.length) parts.push({ kind: 'prose', text: text.slice(from) })
+  return parts
+}
 
 /**
  * 平台原生工具调用方言的标记：DeepSeek 的 `<｜｜DSML｜｜calls>` 用全角竖线，
@@ -40,16 +95,18 @@ function attrValue(attrs: string, key: string): string | null {
  * @returns 命中的调用、剔除方言后的干净文本、是否检测到方言
  */
 export function parseNativeCalls(reply: string): { calls: ToolCall[]; cleanText: string; hit: boolean } {
-  const hasMark = new RegExp(DSML_MARK_RE.source, 'i').test(reply)
-  if (!hasMark && !/<invoke\s+name\s*=/i.test(reply)) return { calls: [], cleanText: reply, hit: false }
+  return parseNativeParts(replyParts(reply))
+}
 
-  // 归一化标记：`< ｜ ｜ DSML ｜ ｜ invoke name="x">` → `<invoke name="x">`
-  const s = reply.replace(DSML_MARK_RE, '')
+function parseNativeParts(parts: ReplyPart[], onProtocol?: (part: ProtocolFence) => string) {
+  const mark = new RegExp(DSML_MARK_RE.source, 'i')
+  const hit = parts.some((p) => p.kind === 'prose' && (mark.test(p.text) || /<invoke\s+name\s*=/i.test(p.text)))
   const calls: ToolCall[] = []
   let cur: { name: string; input: Record<string, unknown> } | null = null
   let param: { key: string; asJson: boolean; value: string } | null = null
-  let dirtyStart = -1
-  let dirtyEnd = -1
+  let callsDepth = 0
+  let showText = true
+  let rest = ''
 
   const flushParam = (): void => {
     if (!cur || !param) return
@@ -73,54 +130,62 @@ export function parseNativeCalls(reply: string): { calls: ToolCall[]; cleanText:
     cur = null
   }
 
-  NATIVE_TAG_RE.lastIndex = 0
-  let lastEnd = 0
-  let m: RegExpExecArray | null
-  while ((m = NATIVE_TAG_RE.exec(s)) !== null) {
-    // 两个标签之间的纯文本：参数还没闭合就属于参数值
-    const between = s.slice(lastEnd, m.index)
-    if (param) param.value += between
-    lastEnd = m.index + m[0].length
-
-    const closing = m[1] === '/'
-    const tag = (m[2] ?? '').toLowerCase()
-    const attrs = m[3] ?? ''
-    if (dirtyStart < 0) dirtyStart = m.index
-    dirtyEnd = lastEnd
-
-    if (tag === 'calls') {
-      flushCall()
+  // 只在下一枚完整标签到达时结算参数；跨过的围栏属于参数原文，不参与识别。
+  let pending = ''
+  for (const part of parts) {
+    if (part.kind !== 'prose') {
+      if (showText) {
+        if (onProtocol && 'body' in part) part.text = onProtocol(part)
+        rest += part.text
+      } else if (param) pending += part.text
       continue
     }
-    if (tag === 'invoke') {
-      flushCall()
+    if (!hit) {
+      rest += part.text
+      continue
+    }
+    // DSML 归一化和多余空行清理都只作用于正文段，不改变示例。
+    const s = part.text.replace(DSML_MARK_RE, '')
+    let visible = ''
+    let lastEnd = 0
+    for (const m of s.matchAll(NATIVE_TAG_RE)) {
+      const between = s.slice(lastEnd, m.index)
+      if (showText) visible += between
+      if (param) param.value += pending + between
+      pending = ''
+      lastEnd = m.index + m[0].length
+
+      const closing = m[1] === '/'
+      const tag = (m[2] ?? '').toLowerCase()
+      const attrs = m[3] ?? ''
+      // 只在最外层 calls 或独立 invoke 闭合后恢复正文。
+      if (tag === 'calls') callsDepth = Math.max(0, callsDepth + (closing ? -1 : 1))
+      showText = callsDepth === 0 && closing && (tag === 'calls' || tag === 'invoke')
+
+      if (tag === 'calls') {
+        flushCall()
+        continue
+      }
+      if (tag === 'invoke') {
+        flushCall()
+        if (closing) continue
+        const name = attrValue(attrs, 'name')
+        if (name) cur = { name, input: {} }
+        continue
+      }
+      // parameter：无论是开还是闭（方言里闭合常缺斜杠），都先结算上一个参数
+      flushParam()
       if (closing) continue
-      const name = attrValue(attrs, 'name')
-      if (name) cur = { name, input: {} }
-      continue
+      const key = attrValue(attrs, 'name')
+      if (!key) continue
+      param = { key, asJson: /string\s*=\s*["']?false/i.test(attrs), value: '' }
     }
-    // parameter：无论是开还是闭（方言里闭合常缺斜杠），都先结算上一个参数
-    flushParam()
-    if (closing) continue
-    const key = attrValue(attrs, 'name')
-    if (!key) continue
-    param = { key, asJson: /string\s*=\s*["']?false/i.test(attrs), value: '' }
+    if (showText) visible += s.slice(lastEnd)
+    else if (param) pending += s.slice(lastEnd)
+    rest += visible.replace(/\n{3,}/g, '\n\n')
   }
   flushCall()
-
-  // 剥掉方言段。没有闭合标签时（流被截断）参数值会落在最后一个标签之后，
-  // 因此截断到行尾整段丢弃，不把残余的 a.txt 之类漏进正文。
-  // 整段闭合（</calls> 或 </invoke> 在场）→ 只删方言区间，块后正文保留；
-  // 未闭合（流被截断）→ 从标记处截到结尾，参数残余不再漏进正文。
-  const wholeClosed = /<\/\s*calls\s*>/i.test(s) || /<\/\s*invoke\s*>/i.test(s)
-  let rest = s
-  if (dirtyStart >= 0 && !wholeClosed) {
-    rest = s.slice(0, dirtyStart)
-  } else if (dirtyStart >= 0 && dirtyEnd > dirtyStart) {
-    rest = s.slice(0, dirtyStart) + s.slice(dirtyEnd)
-  }
-  const clean = rest.replace(/\n{3,}/g, '\n\n').trim()
-  return { calls, cleanText: clean, hit: true }
+  return { calls, cleanText: hit ? rest.trim() : rest, hit }
 }
 
 /**
@@ -136,22 +201,13 @@ export function parseNativeCalls(reply: string): { calls: ToolCall[]; cleanText:
 export function parseToolCalls(reply: string): ParsedReply {
   const calls: ToolCall[] = []
   const malformed: string[] = []
-  let clean = reply
-
-  for (const m of reply.matchAll(FENCE_RE)) {
-    const info = (m[1] ?? '').trim().toLowerCase()
-    let raw = m[2] ?? ''
-    const declared = info.startsWith('lidow') || info.startsWith('tool')
-    if (!declared) {
-      // DOM 抓取可能把代码块头部的「lidow + 复制/下载」混进块内容（实测：
-      // "```\nlidow复制下载{\"tool\":…}\n```），语言标记因此丢失。
-      // 只接受内容里明确带 "tool" 字段的 JSON，避免误吞普通代码块。
-      const at = raw.indexOf('{')
-      const end = raw.lastIndexOf('}')
-      if (at < 0 || end <= at) continue
-      const candidate = raw.slice(at, end + 1)
-      if (!/"tool"\s*:/.test(candidate)) continue
-      raw = candidate
+  const parts = replyParts(reply)
+  const native = parseNativeParts(parts, ({ kind, text: block, body: raw }) => {
+    const declared = kind === 'declared'
+    const rejectBlock = (): string => {
+      if (!declared) return block
+      malformed.push(raw.slice(0, 500))
+      return ''
     }
     let parsed: unknown
     try {
@@ -161,22 +217,13 @@ export function parseToolCalls(reply: string): ParsedReply {
         // 容忍尾逗号
         parsed = JSON.parse(raw.replace(/,\s*([}\]])/g, '$1'))
       } catch {
-        if (declared) {
-          malformed.push(raw.slice(0, 500))
-          clean = clean.replace(m[0], '')
-        }
-        continue
+        return rejectBlock()
       }
     }
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return rejectBlock()
     const obj = parsed as Record<string, unknown>
-    const name = typeof obj.tool === 'string' ? obj.tool : typeof obj.name === 'string' ? obj.name : null
-    if (!name) {
-      if (declared) {
-        malformed.push(raw.slice(0, 500))
-        clean = clean.replace(m[0], '')
-      }
-      continue
-    }
+    const name = typeof obj.tool === 'string' ? obj.tool : declared && typeof obj.name === 'string' ? obj.name : null
+    if (!name) return rejectBlock()
     // 参数来源（按优先级）：
     //  1) input / args 字段（协议规定的写法）
     //  2) 顶层剩余字段 —— 模型经常偷懒写成 {"tool":"bash","command":"ls -la"}，
@@ -191,20 +238,13 @@ export function parseToolCalls(reply: string): ParsedReply {
       input = Object.keys(extra).length > 0 ? extra : {}
     }
     calls.push({ id: `call_${nanoid(8)}`, name, input })
-    clean = clean.replace(m[0], '')
-  }
+    return ''
+  })
 
-  if (calls.length > 0) return { cleanText: clean.trim(), calls, malformed }
-
-  // lidow 协议没命中 → 看是不是平台原生方言
-  const native = parseNativeCalls(clean)
-  if (native.calls.length > 0) {
-    return { cleanText: native.cleanText, calls: native.calls, malformed, native: true }
-  }
-  // 方言标记存在但没提取出调用：把方言块也剔掉，至少不让它糊在正文里
-  if (native.hit) return { cleanText: native.cleanText, calls: [], malformed, native: true }
-
-  return { cleanText: clean.trim(), calls, malformed }
+  // 保留原有协议优先级；展示用的拼接文本绝不再次参与识别。
+  if (calls.length > 0) return { cleanText: parts.map((part) => part.text).join('').trim(), calls, malformed }
+  if (native.hit) return { cleanText: native.cleanText, calls: native.calls, malformed, native: true }
+  return { cleanText: native.cleanText.trim(), calls, malformed }
 }
 
 /**
@@ -220,7 +260,11 @@ const WILD_TOOL_RE =
   /<\s*(?:[\w-]+:)?(?:invoke|parameter)\s+name=|<[ \t]*｜｜DSML｜｜|<\s*(write|read|edit|glob|grep|bash|pwsh|delete|webFetch|todoWrite)\b[^>]*>|["'](?:tool|name)["']\s*:\s*["'](?:write|read|edit|glob|grep|bash|pwsh|delete|webFetch|todoWrite)["']/i
 
 export function looksLikeWildToolIntent(reply: string): boolean {
-  return WILD_TOOL_RE.test(reply)
+  return replyParts(reply).some((part) => {
+    if (part.kind === 'code') return false
+    if (part.kind === 'json' && !/^\s*\{\s*"tool"\s*:/.test(part.body)) return false
+    return WILD_TOOL_RE.test(part.text)
+  })
 }
 
 const PLAN_ONLY_RE =

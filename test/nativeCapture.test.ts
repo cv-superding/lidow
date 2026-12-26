@@ -339,6 +339,32 @@ describe('NativeCapture with CDP byte streaming', () => {
     expect(h.events.filter(e => e.type === 'net-error')).toHaveLength(0)
   })
 
+  it('settles an explicit stop before EOF and drops unflushed and later output', async () => {
+    const h = setup()
+    await h.capture.start()
+    h.cdp.request('a'); h.cdp.response('a'); await settle()
+    h.cdp.data('a', sse('partial'))
+    h.cdp.data('a', sse(' queued'))
+    h.events.length = 0
+    h.cdp.request('stop', 'https://chat.deepseek.com/api/v0/chat/stop_stream')
+    expect(h.events).toEqual([{ type: 'net-response', text: 'partial queued', status: 'stopped' }])
+    expect(h.state).toHaveBeenLastCalledWith('idle', false)
+    await vi.advanceTimersByTimeAsync(150)
+    h.cdp.data('a', sse('late') + done)
+    h.cdp.message('loadingFinished', { requestId: 'a' })
+    expect(h.events).toHaveLength(1)
+  })
+
+  it('does not replay a stream snapshot on transport cancellation', async () => {
+    const h = setup()
+    await h.capture.start()
+    h.cdp.request('a'); h.cdp.response('a'); await settle()
+    h.cdp.data('a', sse('partial'))
+    h.events.length = 0
+    h.cdp.message('loadingFailed', { requestId: 'a', canceled: true })
+    expect(h.events).toEqual([{ type: 'net-response', text: 'partial', status: 'stopped' }])
+  })
+
   it('keeps an empty stopped stream stopped even when DONE arrives instead of loadingFailed', async () => {
     const h = setup()
     await h.capture.start()
