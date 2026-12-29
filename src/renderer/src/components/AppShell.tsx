@@ -667,6 +667,22 @@ export function AppShell(): React.JSX.Element {
           <div key={`${n.ts}-${i}`} className="workspace-notice" data-level={n.level}>
             <span className="workspace-status-dot" />
             <span>{n.message}</span>
+            {n.actionUrl && (
+              <button
+                type="button"
+                className="pointer-events-auto ml-1 shrink-0 underline underline-offset-2"
+                onClick={() => {
+                  void api
+                    .openExternal(n.actionUrl!)
+                    .then((ok) => {
+                      if (!ok) useStore.getState().notice('无法在当前浏览器打开链接', 'warn')
+                    })
+                    .catch(() => useStore.getState().notice('无法在当前浏览器打开链接', 'warn'))
+                }}
+              >
+                {n.actionLabel ?? '在新标签页打开'}
+              </button>
+            )}
           </div>
         ))}
       </div>

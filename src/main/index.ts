@@ -10,6 +10,7 @@ import { WebServer } from './web/server'
 import { createOpenAiHandler, type OpenAiHost } from './web/openaiApi'
 import { BUILT_IN_PROVIDERS } from './providers/registry'
 import type { Session } from '@shared/types'
+import { externalHttpUrl } from '@shared/navigation'
 
 /** 服务端 Web 版：浏览器访问原生网页 UI，Electron 窗口只做隐藏的网页宿主 */
 const WEB_SERVER = process.env.LIDOW_WEB_SERVER === '1'
@@ -334,7 +335,12 @@ function createWindow(host = false): BrowserWindow {
   win.webContents.setWindowOpenHandler(({ url }) => {
     // 渲染层/网页可能触发 window.open；只允许 http(s) 交给系统浏览器，
     // file:// 或自定义协议（ms-*/vbscript 等）一律不执行
-    if (/^https?:\/\//i.test(url)) void shell.openExternal(url)
+    const target = externalHttpUrl(url)
+    if (target) {
+      void shell.openExternal(target).catch(() => {
+        Logger.warn('navigation', '无法在系统浏览器打开链接')
+      })
+    }
     return { action: 'deny' }
   })
   return win

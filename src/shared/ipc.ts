@@ -406,7 +406,14 @@ export type LidowEvent =
   | { type: 'plan-proposed'; sessionId: string; plan: TaskPlan }
   | { type: 'overlay-event'; providerId: string; event: unknown }
   | { type: 'ui-input'; sessionId: string; text: string }
-  | { type: 'notice'; level: 'info' | 'warn' | 'error'; message: string }
+  | {
+      type: 'notice'
+      level: 'info' | 'warn' | 'error'
+      message: string
+      sessionId?: string
+      actionUrl?: string
+      actionLabel?: string
+    }
   | { type: 'ui-panel'; panel: 'chat' | 'web'; open: boolean }
   | { type: 'think-chunk'; sessionId: string; think: string }
   | { type: 'ui-toggle-pure' }
@@ -414,8 +421,9 @@ export type LidowEvent =
   | { type: 'ui-new-session' }
   | {
       type: 'toggle-state'
-      think: boolean
-      search: boolean
+      sessionId: string
+      think: boolean | null
+      search: boolean | null
       thinkAvailable?: boolean
       searchAvailable?: boolean
     }

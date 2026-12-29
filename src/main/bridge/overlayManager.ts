@@ -122,8 +122,9 @@ export class OverlayManager {
 
   /** 网页开关状态（思考 / 搜索）上报 + 页面上是否存在对应按钮 */
   onToggleState?: (
-    think: boolean,
-    search: boolean,
+    sessionId: string,
+    think: boolean | null,
+    search: boolean | null,
     thinkAvailable?: boolean,
     searchAvailable?: boolean
   ) => void
@@ -140,8 +141,9 @@ export class OverlayManager {
 
   setToggleStateHandler(
     fn: (
-      think: boolean,
-      search: boolean,
+      sessionId: string,
+      think: boolean | null,
+      search: boolean | null,
       thinkAvailable?: boolean,
       searchAvailable?: boolean
     ) => void
@@ -547,8 +549,11 @@ export class OverlayManager {
         break
       }
       case 'toggle-state': {
-        // 网页里平台自带开关的真实状态：转发给渲染层给 chip 上色
+        // 与导航事件一样按发送方绑定会话，后台网页不能覆盖当前会话的开关。
+        const sid = this.sessionOfWebContents(sender.id)
+        if (!sid) break
         this.onToggleState?.(
+          sid,
           payload.think,
           payload.search,
           payload.thinkAvailable,

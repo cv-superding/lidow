@@ -21,6 +21,8 @@ import { codeFences, stripCitationMarkers, stripToolArtifacts } from '../textCle
 import { toolLabel } from '../toolLabels'
 import { canSubmitPrompt } from '../composerState'
 import { ToolCard } from './ToolCard'
+import { ComposerToggle } from './ComposerToggle'
+import { externalHttpUrl } from '@shared/navigation'
 import { PureToolbar } from './TitleBar'
 import type { ChatAttachment, ChatTurn, ModelPickerInfo, SkillMeta, ToolResult } from '@shared/types'
 import {
@@ -102,6 +104,42 @@ const MarkdownContent = memo(function MarkdownContent({
       remarkPlugins={[remarkGfm, remarkMath]}
       rehypePlugins={[rehypeKatex]}
       components={{
+        a({ href, children }) {
+          const rawHref = (href ?? '').trim()
+          // 邮件地址仍交给浏览器默认处理，不经过外部 http(s) 校验。
+          if (/^mailto:[^\s<>"']+@[^\s<>"']+$/i.test(rawHref)) {
+            return <a href={rawHref}>{children}</a>
+          }
+          const url = externalHttpUrl(rawHref)
+          if (!url) return <span title="此链接不是有效的 http(s) 地址">{children}</span>
+          return (
+            <a
+              href={url}
+              target="_blank"
+              rel="noopener noreferrer"
+              title={WEB_MODE ? '在新标签页打开' : '在系统浏览器打开'}
+              onClick={(event) => {
+                event.preventDefault()
+                void api
+                  .openExternal(url)
+                  .then((ok) => {
+                    if (!ok) {
+                      useStore
+                        .getState()
+                        .notice(WEB_MODE ? '无法打开链接，请检查浏览器是否拦截新标签页' : '无法在系统浏览器打开链接', 'warn')
+                    }
+                  })
+                  .catch(() => {
+                    useStore
+                      .getState()
+                      .notice(WEB_MODE ? '无法打开链接，请检查浏览器是否拦截新标签页' : '无法在系统浏览器打开链接', 'warn')
+                  })
+              }}
+            >
+              {children}
+            </a>
+          )
+        },
         code({ className, children, ...props }) {
           const match = /language-(\w+)/.exec(className ?? '')
           const raw = String(children)
@@ -1085,6 +1123,7 @@ export function ChatPanel({ mode = 'pure' }: { mode?: 'pure' | 'workbench' }): R
   const project = useActiveProject()
   const providers = useStore((s) => s.providers)
   const toggleState = useStore((s) => s.toggleState)
+  const toggleReady = toggleState.sessionId === activeSession?.id
   const providerActions = activeSession
     ? (providers.find((p) => p.id === activeSession.providerId)?.adapter?.composerActions ?? [])
     : []
@@ -2261,7 +2300,7 @@ export function ChatPanel({ mode = 'pure' }: { mode?: 'pure' | 'workbench' }): R
               }
             }}
           />
-          <div className="flex items-center gap-1.5 px-3 pb-2.5 pt-1">
+          <div className="flex flex-wrap items-center gap-1.5 px-3 pb-2.5 pt-1">
             <button
               className="btn btn-ghost btn-icon btn-sm"
               title="上传文件/图片（附加到网页输入区）"
@@ -2283,12 +2322,13 @@ export function ChatPanel({ mode = 'pure' }: { mode?: 'pure' | 'workbench' }): R
             </button>
             <PermissionPicker />
             {hasThinkToggle && (
-              <button
-                className="composer-chip disabled:opacity-40"
-                data-active={toggleState.think}
-                disabled={busy || !toggleState.thinkAvailable}
-                title={!toggleState.thinkAvailable ? '当前网页未检测到深度思考开关' : '深度思考'}
-                onClick={() => {
+              <ComposerToggle
+                label={thinkLabel}
+                icon={<IconBrain size={13} />}
+                state={toggleReady ? toggleState.think : null}
+                available={toggleReady && toggleState.thinkAvailable}
+                busy={busy}
+                onToggle={() => {
                   if (!activeSession) return
                   void api
                     .overlayToggle(activeSession.id, 'toggle-think')
@@ -2297,18 +2337,16 @@ export function ChatPanel({ mode = 'pure' }: { mode?: 'pure' | 'workbench' }): R
                     })
                     .catch(() => useStore.getState().notice('切换深度思考失败', 'warn'))
                 }}
-              >
-                <IconBrain size={13} />
-                <span>{thinkLabel}</span>
-              </button>
+              />
             )}
             {hasSearchToggle && (
-              <button
-                className="composer-chip disabled:opacity-40"
-                data-active={toggleState.search}
-                disabled={busy || !toggleState.searchAvailable}
-                title={!toggleState.searchAvailable ? '当前网页未检测到联网搜索开关' : '智能搜索'}
-                onClick={() => {
+              <ComposerToggle
+                label="智能搜索"
+                icon={<IconGlobe size={13} />}
+                state={toggleReady ? toggleState.search : null}
+                available={toggleReady && toggleState.searchAvailable}
+                busy={busy}
+                onToggle={() => {
                   if (!activeSession) return
                   void api
                     .overlayToggle(activeSession.id, 'toggle-search')
@@ -2317,10 +2355,7 @@ export function ChatPanel({ mode = 'pure' }: { mode?: 'pure' | 'workbench' }): R
                     })
                     .catch(() => useStore.getState().notice('切换联网搜索失败', 'warn'))
                 }}
-              >
-                <IconGlobe size={13} />
-                <span>智能搜索</span>
-              </button>
+              />
             )}
             <span className="flex-1" />
             {models && models.options.length > 0 && (
